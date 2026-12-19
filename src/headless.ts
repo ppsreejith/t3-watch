@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fetchAgyUsage, mergeAntigravityUsage } from "./agy.js";
 import { listWatchSessions, readServerRuntime, READ_SCOPE } from "./config.js";
 import { formatAgo, label, lastActive, providerLabel, threadStatus, usageLines } from "./format.js";
 import { METHODS, type ReadOnlyMethod, type ServerConfigStreamItem, type ShellStreamItem, type ThreadStreamItem } from "./protocol.js";
@@ -166,6 +167,14 @@ export async function runDoctor(client: RpcClient, context: { tokenFile: string;
     const windows = provider?.usageLimits?.windows ?? [];
     const summary = windows.map((w) => `${w.label} ${Math.round(w.usedPercent)}%`).join(" · ") || usageLines(id, provider, 60)[1]?.parts[0]?.[0] || "none";
     line(`${providerLabel(id)} usage`, summary, Boolean(provider));
+  }
+  const agyBase = providers.providers.get("antigravity");
+  if (agyBase && agyBase.enabled !== false && agyBase.status !== "disabled") {
+    const agyLimits = await fetchAgyUsage({ timeoutMs: 15_000 });
+    const agyProvider = mergeAntigravityUsage(agyBase, agyLimits);
+    const windows = agyProvider?.usageLimits?.windows ?? [];
+    const summary = windows.map((w) => `${w.label} ${Math.round(w.usedPercent)}%`).join(" · ") || usageLines("antigravity", agyProvider, 60)[1]?.parts[0]?.[0] || "none";
+    line("Gemini usage", `${summary} (via agy)`, windows.length > 0);
   }
   line("Client calls", `${Object.values(METHODS).join(", ")} (allowlist, nothing else is ever sent)`);
   client.close();

@@ -139,9 +139,23 @@ export class ThreadState {
   }
 
   private trim(): void {
-    if (this.items.size <= MAX_THREAD_ITEMS) return;
-    const ordered = [...this.items.values()].sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0));
-    for (const old of ordered.slice(0, ordered.length - MAX_THREAD_ITEMS)) this.items.delete(old.id);
+    const excess = this.items.size - MAX_THREAD_ITEMS;
+    if (excess <= 0) return;
+    if (excess === 1) {
+      let oldestId: string | undefined;
+      let oldestOrd = Infinity;
+      for (const item of this.items.values()) {
+        const ord = item.ordinal ?? 0;
+        if (ord < oldestOrd) {
+          oldestOrd = ord;
+          oldestId = item.id;
+        }
+      }
+      if (oldestId !== undefined) this.items.delete(oldestId);
+    } else {
+      const ordered = [...this.items.values()].sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0));
+      for (const old of ordered.slice(0, excess)) this.items.delete(old.id);
+    }
     this.hasMoreHistory = true;
   }
 

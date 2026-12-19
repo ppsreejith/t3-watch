@@ -67,7 +67,7 @@ export function structure(items: TurnItem[]): Entry[] {
 const COLLAPSED_MESSAGE_ROWS = 3;
 
 const signature = (item: TurnItem): string =>
-  `${item.updatedAt ?? ""}|${item.status ?? ""}|${item.streaming ? 1 : 0}|${typeof item.text === "string" ? item.text.length : -1}|${typeof item.output === "string" ? item.output.length : -1}`;
+  `${item.updatedAt ?? ""}|${item.status ?? ""}|${item.streaming ? 1 : 0}|${typeof item.text === "string" ? item.text.length : -1}|${typeof item.output === "string" ? item.output.length : -1}|${typeof item.markdown === "string" ? item.markdown.length : -1}|${typeof item.result === "string" ? item.result.length : -1}|${Array.isArray(item.steps) ? item.steps.length : -1}`;
 
 const indent = (blocks: Block[]): Block[] =>
   blocks.map((b) => ({ ...b, prefix: `  ${b.prefix}`, cont: `  ${b.cont ?? " ".repeat(b.prefix.length)}` }));
@@ -144,6 +144,11 @@ export class Transcript {
       }
     });
     for (const cachedKey of this.rowCache.keys()) if (!seen.has(cachedKey)) this.rowCache.delete(cachedKey);
+    if (state.loaded && this.flipped.size > 0) {
+      for (const flippedKey of this.flipped) {
+        if (!layout.index.has(flippedKey) && !layout.owner.has(flippedKey)) this.flipped.delete(flippedKey);
+      }
+    }
     if (state.loaded && layout.entries.length === 0) note("No messages yet.", "dim");
     this.cached = { key, layout };
     return layout;

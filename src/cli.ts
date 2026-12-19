@@ -194,8 +194,12 @@ export async function main(argv: string[]): Promise<void> {
   }
 
   let lastReissue = 0;
+  let cachedEndpoint = resolveEndpoint(args.url);
   const client = new RpcClient({
-    resolve: () => ({ url: resolveEndpoint(args.url).wsUrl, token: token! }),
+    resolve: () => {
+      cachedEndpoint = resolveEndpoint(args.url);
+      return { url: cachedEndpoint.wsUrl, token: token! };
+    },
     onAuthRejected: async () => {
       // A revoked or expired file token is replaced once a minute at most; env tokens are left alone.
       if (envToken || Date.now() - lastReissue < 60_000) return false;
@@ -223,7 +227,7 @@ export async function main(argv: string[]): Promise<void> {
     follow: args.follow,
     usage: args.usage,
     select: args.select,
-    endpointLabel: () => resolveEndpoint(args.url).display,
-    serverVersion: () => (args.url ? undefined : resolveEndpoint().serverVersion),
+    endpointLabel: () => cachedEndpoint.display,
+    serverVersion: () => (args.url ? undefined : cachedEndpoint.serverVersion),
   }).start();
 }

@@ -1,7 +1,8 @@
 import { METHODS, type ProviderStatus, type ServerConfigStreamItem, type ShellStreamItem, type ThreadStreamItem } from "./protocol.js";
 import type { ConnectionState, RpcClient } from "./rpc.js";
 import { ProvidersState, ShellState, ThreadState } from "./store.js";
-import { label, lastActive, providerLabel, threadActivity, threadStatus, usageLines, type UsageLine } from "./format.js";
+import { AgyUsagePoller, mergeAntigravityUsage } from "./agy.js";
+import { allocateUsageHeights, label, lastActive, providerLabel, threadActivity, threadStatus, usageLines, type UsageLine, type UsageProviderId } from "./format.js";
 import { isSettled, isSubagent, listThreads, pickThreads, recentColumns, resolveThreadIds, shortId } from "./select.js";
 import { ACTIVE_BACKGROUND, RESET, PAINT, cell, highlight, padded, paint, withBackground, type Part } from "./render.js";
 import {
@@ -74,7 +75,8 @@ interface Search {
 }
 
 const MIN_COLUMN_WIDTH = 26;
-const PROVIDER_PAINT = (id: string | undefined) => (id === "codex" ? "codex" : id === "claudeAgent" ? "claude" : "header");
+const PROVIDER_PAINT = (id: string | undefined) =>
+  id === "codex" ? "codex" : id === "claudeAgent" ? "claude" : id === "antigravity" ? "antigravity" : "header";
 
 type KeyName =
   | "up" | "down" | "left" | "right" | "shift-left" | "shift-right"
@@ -126,6 +128,7 @@ const clamp = (value: number, min: number, max: number) => Math.min(Math.max(val
 export class Dashboard {
   private readonly shell = new ShellState();
   private readonly providers = new ProvidersState();
+  private readonly agyPoller = new AgyUsagePoller(() => this.scheduleRender());
   private columns: Column[] = [];
   private selected = 0;
   private offset = 0;
@@ -160,6 +163,7 @@ export class Dashboard {
     this.stdin.resume();
     this.stdin.on("data", (data: string) => this.onInput(data));
     this.stdout.on("resize", () => {
+      this.syncAgyPolling();
       this.previous = [];
       this.stdout.write("\x1b[2J");
       this.render();
@@ -180,7 +184,9 @@ export class Dashboard {
 
     this.client.subscribe("shell", METHODS.subscribeShell, {}, {
       onValues: (values) => {
-        for (const value of values) this.shell.apply(value as ShellStreamItem);
+        let changed = false;
+        for (const value of values) if (this.shell.apply(value as ShellStreamItem)) changed = true;
+        if (!changed) return;
         this.onShellChanged();
         this.scheduleRender();
       },
@@ -188,7 +194,10 @@ export class Dashboard {
     });
     this.client.subscribe("config", METHODS.subscribeServerConfig, {}, {
       onValues: (values) => {
-        for (const value of values) this.providers.apply(value as ServerConfigStreamItem);
+        let changed = false;
+        for (const value of values) if (this.providers.apply(value as ServerConfigStreamItem)) changed = true;
+        if (!changed) return;
+        this.syncAgyPolling();
         this.scheduleRender();
       },
       onExit: (failure) => failure && this.setNotice(`Provider status: ${failure}`, "bad"),
@@ -201,7 +210,10 @@ export class Dashboard {
   }
 
   quit(code = 0): never {
+    clearTimeout(this.renderTimer);
+    this.renderTimer = undefined;
     clearInterval(this.tickTimer);
+    this.agyPoller.stop();
     this.client.close();
     this.restore();
     process.exit(code);
@@ -210,6 +222,10 @@ export class Dashboard {
   private restore(): void {
     if (this.restored) return;
     this.restored = true;
+    clearTimeout(this.renderTimer);
+    this.renderTimer = undefined;
+    clearInterval(this.tickTimer);
+    this.agyPoller.stop();
     try {
       this.stdin.setRawMode?.(false);
     } catch {}
@@ -319,8 +335,9 @@ export class Dashboard {
       { threadId, acceptBoundedSnapshot: true },
       {
         onValues: (values) => {
-          for (const value of values) column.state.apply(value as ThreadStreamItem);
-          this.scheduleRender();
+          let changed = false;
+          for (const value of values) if (column.state.apply(value as ThreadStreamItem)) changed = true;
+          if (changed) this.scheduleRender();
         },
         onExit: (failure) => {
           column.state.error = failure ?? "stream ended; resubscribing";
@@ -433,12 +450,14 @@ export class Dashboard {
         this.repick = this.selection.mode !== "ids";
         this.setNotice("Reconnecting and refreshing…", "info");
         this.client.reconnectNow();
+        if (this.usage && this.shouldShowAntigravity()) this.agyPoller.refresh(true);
         return;
       case "p":
         this.openPicker();
         return;
       case "u":
         this.usage = !this.usage;
+        this.syncAgyPolling();
         this.previous = [];
         return;
       default:
@@ -857,10 +876,12 @@ export class Dashboard {
     }
 
     if (usageOn) {
+      const showAgy = this.shouldShowAntigravity();
       titles.push(padded([["Usage", "header"]], usageWidth));
-      statuses.push(padded([["Claude /usage · Codex /status", "dim"]], usageWidth));
-      bodies.push(this.renderUsage(usageWidth, bodyHeight));
-      footers.push(padded([[this.providers.loaded ? "as reported by T3" : "waiting for T3…", "dim"]], usageWidth));
+      statuses.push(padded([[showAgy ? "Claude · Codex · Gemini" : "Claude /usage · Codex /status", "dim"]], usageWidth));
+      bodies.push(this.renderUsage(usageWidth, bodyHeight, showAgy));
+      const footer = !this.providers.loaded ? "waiting for T3…" : showAgy ? "T3 + agy usage" : "as reported by T3";
+      footers.push(padded([[footer, "dim"]], usageWidth));
     }
 
     // The selected column's header gets a tinted background and a bright frame.
@@ -889,15 +910,25 @@ export class Dashboard {
     return lines;
   }
 
-  private findProvider(driver: "claudeAgent" | "codex"): ProviderStatus | undefined {
+  private findProvider(driver: UsageProviderId): ProviderStatus | undefined {
     const direct = this.providers.providers.get(driver);
     if (direct) return direct;
     return [...this.providers.providers.values()].find((p) => p.driver === driver && p.enabled !== false);
   }
 
-  private renderUsage(width: number, height: number): string[] {
+  private shouldShowAntigravity(): boolean {
+    const provider = this.findProvider("antigravity");
+    if (provider && provider.enabled !== false && provider.status !== "disabled") return true;
+    return Boolean(this.agyPoller.limits && this.agyPoller.limits.windows.length > 0);
+  }
+
+  private syncAgyPolling(): void {
+    const usageVisible = this.usage && (this.stdout.columns || 80) >= 72;
+    this.agyPoller.setActive(usageVisible && this.shouldShowAntigravity());
+  }
+
+  private renderUsage(width: number, height: number, showAgy: boolean): string[] {
     const inner = width - 2;
-    const sectionHeight = Math.max(1, Math.floor((height - 1) / 2));
     const toRows = (lines: UsageLine[], rows: number) => {
       const out: string[] = [];
       for (let i = 0; i < rows; i++) {
@@ -911,10 +942,28 @@ export class Dashboard {
       return Array.from({ length: height }, (_, i) => padded(i === 0 ? [["Loading provider status…", "dim"]] : [], width));
     }
     const now = Date.now();
-    const claude = usageLines("claudeAgent", this.findProvider("claudeAgent"), inner, now);
-    const codex = usageLines("codex", this.findProvider("codex"), inner, now);
-    const rows = [...toRows(claude, sectionHeight), paint("─".repeat(width), "border")];
-    rows.push(...toRows(codex, height - rows.length));
+    const sections: UsageLine[][] = [
+      usageLines("claudeAgent", this.findProvider("claudeAgent"), inner, now),
+      usageLines("codex", this.findProvider("codex"), inner, now),
+    ];
+    if (showAgy) {
+      const agyProvider = mergeAntigravityUsage(this.findProvider("antigravity"), this.agyPoller.limits);
+      sections.push(
+        usageLines("antigravity", agyProvider, inner, now, {
+          loading: this.agyPoller.loading && !this.agyPoller.limits,
+          loadingLabel: "Fetching from agy…",
+        }),
+      );
+    }
+    const heights = allocateUsageHeights(sections.map((section) => section.length), height);
+    const rows: string[] = [];
+    sections.forEach((lines, index) => {
+      if (index > 0 && rows.length < height) rows.push(paint("─".repeat(width), "border"));
+      const remaining = Math.max(0, height - rows.length);
+      const sectionRows = index === sections.length - 1 ? remaining : Math.min(heights[index] ?? 1, remaining);
+      rows.push(...toRows(lines, sectionRows));
+    });
+    while (rows.length < height) rows.push(padded([], width));
     return rows.slice(0, height);
   }
 
@@ -941,10 +990,12 @@ export class Dashboard {
     const state = this.client.state;
     const parts: Part[] = [];
     switch (state.kind) {
-      case "open":
+      case "open": {
         parts.push(["● ", "good"], [`connected ${this.options.endpointLabel()}`, "plain"]);
-        if (this.options.serverVersion()) parts.push([` · T3 ${this.options.serverVersion()}`, "dim"]);
+        const version = this.options.serverVersion();
+        if (version) parts.push([` · T3 ${version}`, "dim"]);
         break;
+      }
       case "connecting":
         parts.push(["◌ ", "warn"], [`connecting to ${this.options.endpointLabel()}…`, "warn"]);
         break;

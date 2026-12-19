@@ -24,6 +24,7 @@ export const PAINT: Record<string, string> = {
   header: "\x1b[1m",
   claude: `\x1b[1m${fg(209)}`,
   codex: `\x1b[1m${fg(80)}`,
+  antigravity: `\x1b[1m${fg(111)}`,
   border: fg(240),
   selected: `\x1b[1m${fg(231)}`,
   marker: `\x1b[1m${fg(75)}`,

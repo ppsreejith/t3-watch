@@ -379,6 +379,7 @@ export function providerLabel(instanceId: string | undefined, providers?: Map<st
   if (!instanceId) return "Agent";
   if (instanceId === "claudeAgent") return "Claude";
   if (instanceId === "codex") return "Codex";
+  if (instanceId === "antigravity") return "Antigravity";
   return providers?.get(instanceId)?.displayName ?? instanceId;
 }
 
@@ -487,24 +488,30 @@ export function usageTone(percent: number): Tone {
   return "good";
 }
 
+export type UsageProviderId = "claudeAgent" | "codex" | "antigravity";
+
 export interface UsageLine {
-  parts: Array<[string, Style | Tone | "header" | "claude" | "codex"]>;
+  parts: Array<[string, Style | Tone | "header" | "claude" | "codex" | "antigravity"]>;
 }
 
-/** Lines for one provider in the usage column (Claude's /usage, Codex's /status equivalent). */
+/** Lines for one provider in the usage column (Claude /usage, Codex /status, Antigravity Gemini). */
 export function usageLines(
-  instanceId: "claudeAgent" | "codex",
+  instanceId: UsageProviderId,
   provider: ProviderStatus | undefined,
   width: number,
   now = Date.now(),
+  options?: { loading?: boolean; loadingLabel?: string },
 ): UsageLine[] {
-  const name = instanceId === "claudeAgent" ? "Claude" : "Codex";
-  const color = instanceId === "claudeAgent" ? "claude" : "codex";
+  const name = instanceId === "claudeAgent" ? "Claude" : instanceId === "codex" ? "Codex" : "Antigravity";
+  const color = instanceId === "claudeAgent" ? "claude" : instanceId === "codex" ? "codex" : "antigravity";
   const lines: UsageLine[] = [];
-  const plan = provider?.auth?.label?.replace(/\s*Subscription$/i, "");
+  const plan =
+    instanceId === "antigravity"
+      ? "Gemini"
+      : provider?.auth?.label?.replace(/\s*Subscription$/i, "");
   lines.push({ parts: [[name, color], [plan ? ` · ${plan}` : "", "dim"]] });
   if (!provider) {
-    lines.push({ parts: [["Not reported by T3", "dim"]] });
+    lines.push({ parts: [[options?.loading ? (options.loadingLabel ?? "Fetching usage…") : "Not reported by T3", "dim"]] });
     return lines;
   }
   if (provider.enabled === false || provider.status === "disabled") {
@@ -513,7 +520,7 @@ export function usageLines(
   }
   const limits = provider.usageLimits;
   if (!limits || (limits.windows.length === 0 && !limits.unavailable)) {
-    lines.push({ parts: [["No usage data yet", "dim"]] });
+    lines.push({ parts: [[options?.loading ? (options.loadingLabel ?? "Fetching usage…") : "No usage data yet", "dim"]] });
     return lines;
   }
   if (limits.unavailable) {
@@ -526,6 +533,37 @@ export function usageLines(
   }
   if (limits.checkedAt) lines.push({ parts: [[`checked ${formatAgo(limits.checkedAt, now)}`, "dim"]] });
   return lines;
+}
+
+/** Allocates vertical rows across stacked usage sections separated by 1-row borders. */
+export function allocateUsageHeights(sectionLengths: number[], totalHeight: number): number[] {
+  const count = sectionLengths.length;
+  if (count === 0) return [];
+  const available = Math.max(0, totalHeight - (count - 1));
+  if (count === 1) return [available];
+  const alloc = sectionLengths.map((len) => Math.max(1, len));
+  let used = alloc.reduce((a, b) => a + b, 0);
+
+  if (used <= available) {
+    let spare = available - used;
+    for (let i = 0; i < count - 1 && spare > 0; i++) {
+      alloc[i] += 1;
+      spare -= 1;
+    }
+    alloc[count - 1] += spare;
+    return alloc;
+  }
+
+  while (used > available) {
+    let tallest = -1;
+    for (let i = 0; i < count; i++) {
+      if (alloc[i] > 1 && (tallest === -1 || alloc[i] > alloc[tallest])) tallest = i;
+    }
+    if (tallest === -1) break;
+    alloc[tallest] -= 1;
+    used -= 1;
+  }
+  return alloc;
 }
 
 function windowLines(window: UsageWindow, width: number, now: number): UsageLine[] {

@@ -86,13 +86,8 @@ export class RpcClient extends EventEmitter {
   close(): void {
     this.stopped = true;
     clearTimeout(this.retryTimer);
-    clearInterval(this.pingTimer);
-    for (const sub of this.subs.values()) clearTimeout(sub.retryTimer);
-    const ws = this.ws;
-    this.ws = undefined;
-    ws?.removeAllListeners();
-    ws?.on("error", () => {});
-    ws?.terminate();
+    this.retryTimer = undefined;
+    this.teardownSocket();
     this.setState({ kind: "closed" });
   }
 
@@ -174,6 +169,7 @@ export class RpcClient extends EventEmitter {
     ws.on("unexpected-response", (request, response) => {
       const status = response.statusCode ?? 0;
       let body = "";
+      response.on("error", (err) => fail(err.message || `HTTP ${status}`));
       response.on("data", (chunk: Buffer) => {
         if (body.length < 4096) body += chunk.toString("utf8");
       });

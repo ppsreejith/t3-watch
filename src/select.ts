@@ -45,7 +45,10 @@ export function isListed(thread: LocatedThread, options: ListOptions, now = Date
 }
 
 export function sortByActivity<T extends ShellThread>(threads: Iterable<T>): T[] {
-  return [...threads].sort((a, b) => activityTime(b) - activityTime(a) || a.id.localeCompare(b.id));
+  const keyed: Array<{ thread: T; at: number }> = [];
+  for (const thread of threads) keyed.push({ thread, at: activityTime(thread) });
+  keyed.sort((a, b) => b.at - a.at || a.thread.id.localeCompare(b.thread.id));
+  return keyed.map((entry) => entry.thread);
 }
 
 export function listThreads(threads: Iterable<LocatedThread>, options: ListOptions): LocatedThread[] {
