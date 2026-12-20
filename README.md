@@ -8,7 +8,7 @@ right. Strictly read-only.
 
 ## Requirements
 
-- T3 Code **0.1.3 or newer** running locally (orchestration protocol 2). Tested on macOS.
+- T3 Code **0.1.14 or newer** running locally (orchestration protocol 2; native Antigravity Gemini usage requires `0.1.14+`, on-demand tool outputs use `0.1.17+`). Tested on macOS.
 - Node.js 22+
 
 ## Install

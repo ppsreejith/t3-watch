@@ -549,13 +549,48 @@ export interface UsageLine {
   parts: Array<[string, Style | Tone | "header" | "claude" | "codex" | "antigravity"]>;
 }
 
-/** Lines for one provider in the usage column (Claude /usage, Codex /status, Antigravity Gemini). */
+const isGeminiWindow = (window: UsageWindow): boolean => {
+  const id = window.id.toLowerCase();
+  if (id.startsWith("3p-")) return false;
+  return id.startsWith("gemini-") || /\bgemini\b/i.test(window.label);
+};
+
+const windowOrder = (window: UsageWindow): number => {
+  if (window.windowDurationMins !== undefined) return window.windowDurationMins;
+  if (window.kind === "session") return 300;
+  if (window.kind === "weekly") return 10_080;
+  if (window.kind === "monthly") return 43_200;
+  return Number.MAX_SAFE_INTEGER;
+};
+
+function normalizeGeminiWindow(window: UsageWindow): UsageWindow {
+  const id = window.id.toLowerCase();
+  if (id === "gemini-5h" || (id.startsWith("gemini-") && window.windowDurationMins === 300)) {
+    return window.label === "5-hour" ? window : { ...window, label: "5-hour" };
+  }
+  if (id === "gemini-weekly" || (id.startsWith("gemini-") && window.windowDurationMins === 10_080)) {
+    return window.label === "Weekly" ? window : { ...window, label: "Weekly" };
+  }
+  const label = window.label.replace(/^Gemini\s*[·:-]\s*/i, "").trim() || window.label;
+  return label === window.label ? window : { ...window, label };
+}
+
+/** Filters an Antigravity provider status down to Gemini quota windows (excluding `3p-*` buckets). */
+export function antigravityGeminiProvider(provider: ProviderStatus | undefined): ProviderStatus | undefined {
+  if (!provider) return undefined;
+  if (provider.enabled === false || provider.status === "disabled") return provider;
+  const limits = provider.usageLimits;
+  if (!limits) return provider;
+  const windows = limits.windows.filter(isGeminiWindow).map(normalizeGeminiWindow).sort((a, b) => windowOrder(a) - windowOrder(b));
+  return { ...provider, usageLimits: { ...limits, windows } };
+}
+
+/** Lines for one provider in the usage column (Claude, Codex, Antigravity Gemini). */
 export function usageLines(
   instanceId: UsageProviderId,
   provider: ProviderStatus | undefined,
   width: number,
   now = Date.now(),
-  options?: { loading?: boolean; loadingLabel?: string },
 ): UsageLine[] {
   const name = instanceId === "claudeAgent" ? "Claude" : instanceId === "codex" ? "Codex" : "Antigravity";
   const color = instanceId === "claudeAgent" ? "claude" : instanceId === "codex" ? "codex" : "antigravity";
@@ -566,7 +601,7 @@ export function usageLines(
       : provider?.auth?.label?.replace(/\s*Subscription$/i, "");
   lines.push({ parts: [[name, color], [plan ? ` · ${plan}` : "", "dim"]] });
   if (!provider) {
-    lines.push({ parts: [[options?.loading ? (options.loadingLabel ?? "Fetching usage…") : "Not reported by T3", "dim"]] });
+    lines.push({ parts: [["Not reported by T3", "dim"]] });
     return lines;
   }
   if (provider.enabled === false || provider.status === "disabled") {
@@ -575,7 +610,7 @@ export function usageLines(
   }
   const limits = provider.usageLimits;
   if (!limits || (limits.windows.length === 0 && !limits.unavailable && !limits.needsUsageAccess)) {
-    lines.push({ parts: [[options?.loading ? (options.loadingLabel ?? "Fetching usage…") : "No usage data yet", "dim"]] });
+    lines.push({ parts: [["No usage data yet", "dim"]] });
     return lines;
   }
   if (limits.needsUsageAccess && limits.windows.length === 0) {

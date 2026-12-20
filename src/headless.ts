@@ -1,7 +1,6 @@
 import fs from "node:fs";
-import { fetchAgyUsage, hasT3GeminiUsage, mergeAntigravityUsage } from "./agy.js";
 import { listWatchSessions, readServerRuntime, READ_SCOPE } from "./config.js";
-import { formatAgo, label, lastActive, providerLabel, threadStatus, usageLines } from "./format.js";
+import { antigravityGeminiProvider, formatAgo, label, lastActive, providerLabel, threadStatus, usageLines } from "./format.js";
 import { METHODS, type ReadOnlyMethod, type ServerConfigStreamItem, type ShellStreamItem, type ThreadStreamItem } from "./protocol.js";
 import type { ConnectionState, RpcClient } from "./rpc.js";
 import { isListed, isSettled, isSubagent, listThreads, resolveThreadIds, shortId, sortByActivity } from "./select.js";
@@ -168,19 +167,15 @@ export async function runDoctor(client: RpcClient, context: { tokenFile: string;
     const summary = windows.map((w) => `${w.label} ${Math.round(w.usedPercent)}%`).join(" · ") || usageLines(id, provider, 60)[1]?.parts[0]?.[0] || "none";
     line(`${providerLabel(id)} usage`, summary, Boolean(provider));
   }
-  const agyBase = providers.providers.get("antigravity");
-  if (agyBase && agyBase.enabled !== false && agyBase.status !== "disabled") {
-    const native = hasT3GeminiUsage(agyBase);
-    const agyLimits = native ? undefined : await fetchAgyUsage({ timeoutMs: 15_000 });
-    const agyProvider = mergeAntigravityUsage(agyBase, agyLimits);
-    const windows = agyProvider?.usageLimits?.windows ?? [];
-    const source = native ? "via T3" : "via agy";
+  const antigravity = antigravityGeminiProvider(providers.providers.get("antigravity"));
+  if (antigravity && antigravity.enabled !== false && antigravity.status !== "disabled") {
+    const windows = antigravity.usageLimits?.windows ?? [];
     const summary =
       windows.map((w) => `${w.label} ${Math.round(w.usedPercent)}%`).join(" · ") ||
-      (agyBase.usageLimits?.needsUsageAccess
-        ? "Allow Antigravity usage access in T3 Settings (or run `agy login`)"
-        : usageLines("antigravity", agyProvider, 60)[1]?.parts[0]?.[0] || "none");
-    line("Gemini usage", windows.length > 0 ? `${summary} (${source})` : summary, windows.length > 0);
+      (antigravity.usageLimits?.needsUsageAccess
+        ? "Allow Antigravity usage access in T3 (Usage → Limits)"
+        : usageLines("antigravity", antigravity, 60)[1]?.parts[0]?.[0] || "none");
+    line("Gemini usage", summary, windows.length > 0);
   }
   line("Client calls", `${Object.values(METHODS).join(", ")} (allowlist, nothing else is ever sent)`);
   client.close();

@@ -1,8 +1,7 @@
 import { METHODS, type ProviderStatus, type ServerConfigStreamItem, type ShellStreamItem, type ThreadStreamItem, type TurnItem } from "./protocol.js";
 import type { ConnectionState, RpcClient } from "./rpc.js";
 import { hasOmittedBody, ProvidersState, ShellState, ThreadState } from "./store.js";
-import { AgyUsagePoller, hasT3GeminiUsage, mergeAntigravityUsage } from "./agy.js";
-import { allocateUsageHeights, label, lastActive, providerLabel, threadActivity, threadStatus, usageLines, type UsageLine, type UsageProviderId } from "./format.js";
+import { allocateUsageHeights, antigravityGeminiProvider, label, lastActive, providerLabel, threadActivity, threadStatus, usageLines, type UsageLine, type UsageProviderId } from "./format.js";
 import { isSettled, isSubagent, listThreads, pickThreads, recentColumns, resolveThreadIds, shortId } from "./select.js";
 import { ACTIVE_BACKGROUND, RESET, PAINT, cell, highlight, padded, paint, withBackground, type Part } from "./render.js";
 import {
@@ -128,7 +127,6 @@ const clamp = (value: number, min: number, max: number) => Math.min(Math.max(val
 export class Dashboard {
   private readonly shell = new ShellState();
   private readonly providers = new ProvidersState();
-  private readonly agyPoller = new AgyUsagePoller(() => this.scheduleRender());
   private readonly fetchingItems = new Set<string>();
   private columns: Column[] = [];
   private selected = 0;
@@ -164,7 +162,6 @@ export class Dashboard {
     this.stdin.resume();
     this.stdin.on("data", (data: string) => this.onInput(data));
     this.stdout.on("resize", () => {
-      this.syncAgyPolling();
       this.previous = [];
       this.stdout.write("\x1b[2J");
       this.render();
@@ -198,7 +195,6 @@ export class Dashboard {
         let changed = false;
         for (const value of values) if (this.providers.apply(value as ServerConfigStreamItem)) changed = true;
         if (!changed) return;
-        this.syncAgyPolling();
         this.scheduleRender();
       },
       onExit: (failure) => failure && this.setNotice(`Provider status: ${failure}`, "bad"),
@@ -214,7 +210,6 @@ export class Dashboard {
     clearTimeout(this.renderTimer);
     this.renderTimer = undefined;
     clearInterval(this.tickTimer);
-    this.agyPoller.stop();
     this.client.close();
     this.restore();
     process.exit(code);
@@ -226,7 +221,6 @@ export class Dashboard {
     clearTimeout(this.renderTimer);
     this.renderTimer = undefined;
     clearInterval(this.tickTimer);
-    this.agyPoller.stop();
     try {
       this.stdin.setRawMode?.(false);
     } catch {}
@@ -451,14 +445,12 @@ export class Dashboard {
         this.repick = this.selection.mode !== "ids";
         this.setNotice("Reconnecting and refreshing…", "info");
         this.client.reconnectNow();
-        if (this.usage && this.needsAgyFallback()) this.agyPoller.refresh(true);
         return;
       case "p":
         this.openPicker();
         return;
       case "u":
         this.usage = !this.usage;
-        this.syncAgyPolling();
         this.previous = [];
         return;
       default:
@@ -897,13 +889,11 @@ export class Dashboard {
     }
 
     if (usageOn) {
-      const showAgy = this.shouldShowAntigravity();
-      const agyViaCli = showAgy && !hasT3GeminiUsage(this.findProvider("antigravity")) && Boolean(this.agyPoller.limits?.windows.length);
+      const showAntigravity = this.shouldShowAntigravity();
       titles.push(padded([["Usage", "header"]], usageWidth));
-      statuses.push(padded([[showAgy ? "Claude · Codex · Gemini" : "Claude /usage · Codex /status", "dim"]], usageWidth));
-      bodies.push(this.renderUsage(usageWidth, bodyHeight, showAgy));
-      const footer = !this.providers.loaded ? "waiting for T3…" : agyViaCli ? "T3 + agy usage" : "as reported by T3";
-      footers.push(padded([[footer, "dim"]], usageWidth));
+      statuses.push(padded([[showAntigravity ? "Claude · Codex · Gemini" : "Claude /usage · Codex /status", "dim"]], usageWidth));
+      bodies.push(this.renderUsage(usageWidth, bodyHeight, showAntigravity));
+      footers.push(padded([[this.providers.loaded ? "as reported by T3" : "waiting for T3…", "dim"]], usageWidth));
     }
 
     // The selected column's header gets a tinted background and a bright frame.
@@ -940,20 +930,10 @@ export class Dashboard {
 
   private shouldShowAntigravity(): boolean {
     const provider = this.findProvider("antigravity");
-    if (provider && provider.enabled !== false && provider.status !== "disabled") return true;
-    return Boolean(this.agyPoller.limits && this.agyPoller.limits.windows.length > 0);
+    return Boolean(provider && provider.enabled !== false && provider.status !== "disabled");
   }
 
-  private needsAgyFallback(): boolean {
-    return this.shouldShowAntigravity() && !hasT3GeminiUsage(this.findProvider("antigravity"));
-  }
-
-  private syncAgyPolling(): void {
-    const usageVisible = this.usage && (this.stdout.columns || 80) >= 72;
-    this.agyPoller.setActive(usageVisible && this.needsAgyFallback());
-  }
-
-  private renderUsage(width: number, height: number, showAgy: boolean): string[] {
+  private renderUsage(width: number, height: number, showAntigravity: boolean): string[] {
     const inner = width - 2;
     const toRows = (lines: UsageLine[], rows: number) => {
       const out: string[] = [];
@@ -972,14 +952,8 @@ export class Dashboard {
       usageLines("claudeAgent", this.findProvider("claudeAgent"), inner, now),
       usageLines("codex", this.findProvider("codex"), inner, now),
     ];
-    if (showAgy) {
-      const agyProvider = mergeAntigravityUsage(this.findProvider("antigravity"), this.agyPoller.limits);
-      sections.push(
-        usageLines("antigravity", agyProvider, inner, now, {
-          loading: this.agyPoller.loading && !this.agyPoller.limits,
-          loadingLabel: "Fetching from agy…",
-        }),
-      );
+    if (showAntigravity) {
+      sections.push(usageLines("antigravity", antigravityGeminiProvider(this.findProvider("antigravity")), inner, now));
     }
     const heights = allocateUsageHeights(sections.map((section) => section.length), height);
     const rows: string[] = [];
