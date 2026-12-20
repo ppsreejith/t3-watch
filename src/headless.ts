@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { fetchAgyUsage, mergeAntigravityUsage } from "./agy.js";
+import { fetchAgyUsage, hasT3GeminiUsage, mergeAntigravityUsage } from "./agy.js";
 import { listWatchSessions, readServerRuntime, READ_SCOPE } from "./config.js";
 import { formatAgo, label, lastActive, providerLabel, threadStatus, usageLines } from "./format.js";
 import { METHODS, type ReadOnlyMethod, type ServerConfigStreamItem, type ShellStreamItem, type ThreadStreamItem } from "./protocol.js";
@@ -77,11 +77,11 @@ export async function runList(client: RpcClient, options: { subagents: boolean; 
   client.close();
   const threads = listThreads(shell.threads.values(), options);
   const out = process.stdout;
-  out.write(`${"ID".padEnd(10)}${"AGENT".padEnd(8)}${"STATUS".padEnd(17)}${"ACTIVE".padEnd(13)}TITLE\n`);
+  out.write(`${"ID".padEnd(10)}${"AGENT".padEnd(12)}${"STATUS".padEnd(17)}${"ACTIVE".padEnd(13)}TITLE\n`);
   for (const t of threads) {
     const status = isSettled(t) ? "Settled" : threadStatus(t).label;
     const title = `${isSubagent(t) ? "↳ " : ""}${label(t.title ?? "(untitled)")}`;
-    out.write(`${shortId(t.id).padEnd(10)}${providerLabel(t.providerInstanceId).padEnd(8)}${status.padEnd(17)}${lastActive(t).padEnd(13)}${title}\n`);
+    out.write(`${shortId(t.id).padEnd(10)}${providerLabel(t.providerInstanceId).padEnd(12)}${status.padEnd(17)}${lastActive(t).padEnd(13)}${title}\n`);
   }
   const hidden = shell.threads.size - threads.length;
   if (hidden > 0) out.write(`\n${hidden} more hidden: --settled includes settled/archived, --subagents includes subagents.\n`);
@@ -170,11 +170,17 @@ export async function runDoctor(client: RpcClient, context: { tokenFile: string;
   }
   const agyBase = providers.providers.get("antigravity");
   if (agyBase && agyBase.enabled !== false && agyBase.status !== "disabled") {
-    const agyLimits = await fetchAgyUsage({ timeoutMs: 15_000 });
+    const native = hasT3GeminiUsage(agyBase);
+    const agyLimits = native ? undefined : await fetchAgyUsage({ timeoutMs: 15_000 });
     const agyProvider = mergeAntigravityUsage(agyBase, agyLimits);
     const windows = agyProvider?.usageLimits?.windows ?? [];
-    const summary = windows.map((w) => `${w.label} ${Math.round(w.usedPercent)}%`).join(" · ") || usageLines("antigravity", agyProvider, 60)[1]?.parts[0]?.[0] || "none";
-    line("Gemini usage", `${summary} (via agy)`, windows.length > 0);
+    const source = native ? "via T3" : "via agy";
+    const summary =
+      windows.map((w) => `${w.label} ${Math.round(w.usedPercent)}%`).join(" · ") ||
+      (agyBase.usageLimits?.needsUsageAccess
+        ? "Allow Antigravity usage access in T3 Settings (or run `agy login`)"
+        : usageLines("antigravity", agyProvider, 60)[1]?.parts[0]?.[0] || "none");
+    line("Gemini usage", windows.length > 0 ? `${summary} (${source})` : summary, windows.length > 0);
   }
   line("Client calls", `${Object.values(METHODS).join(", ")} (allowlist, nothing else is ever sent)`);
   client.close();

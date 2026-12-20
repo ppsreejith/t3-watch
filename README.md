@@ -1,7 +1,7 @@
 # t3-watch
 
 Watch several live [T3 Code](https://t3.codes) conversations side by side in your terminal:
-Claude Code and Codex, streaming as they work, with your Claude and Codex usage limits on the
+Claude Code, Codex and Antigravity, streaming as they work, with your usage limits on the
 right. Strictly read-only.
 
 ![t3-watch showing a Claude Code and a Codex conversation side by side, with the usage column on the right](docs/screenshot.png)
@@ -75,7 +75,7 @@ search moves on or is cleared.
 - **Token:** t3-watch runs `t3 auth session issue --scope orchestration:read`. The token is
   saved to `~/.config/t3-watch/token` (mode 600) and is never printed. T3 rejects anything
   that would send prompts, change threads or start agents with this scope.
-- **Client:** it refuses to send any request except its three read subscriptions.
+- **Client:** it refuses to send any request except its four read-only RPCs (`orchestration.subscribeShell`, `orchestration.subscribeThread`, `orchestration.getTurnItem`, and `subscribeServerConfig`).
 - `t3-watch --doctor` shows the token's scopes. To revoke it, run `t3 auth session list` and
   then `t3 auth session revoke --session-id <id>`. `--reissue-token` creates a new session and
   leaves older `t3-watch` sessions valid until you revoke them or they expire (365 days).

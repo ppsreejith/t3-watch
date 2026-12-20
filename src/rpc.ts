@@ -44,6 +44,12 @@ interface Subscription {
   failures: number;
 }
 
+interface PendingRequest {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
 /**
  * One multiplexed, self-healing WebSocket to T3. Subscriptions are registered by key and are
  * replayed (from a fresh snapshot) after every reconnect.
@@ -55,6 +61,7 @@ export class RpcClient extends EventEmitter {
   private ws: WebSocket | undefined;
   private readonly subs = new Map<string, Subscription>();
   private readonly byRequestId = new Map<string, Subscription>();
+  private readonly pendingRequests = new Map<string, PendingRequest>();
   private nextRequestId = 1;
   private attempt = 0;
   /** Bumped per connection attempt so late results from an older attempt are ignored. */
@@ -119,6 +126,28 @@ export class RpcClient extends EventEmitter {
 
   hasSubscription(key: string): boolean {
     return this.subs.has(key);
+  }
+
+  /** Sends a single-response read-only RPC over the active socket. */
+  request<T = unknown>(method: ReadOnlyMethod, payload: unknown, timeoutMs = 10_000): Promise<T> {
+    assertReadOnlyMethod(method);
+    if (this.state.kind !== "open" || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error("Not connected to T3."));
+    }
+    const id = String(this.nextRequestId++);
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.pendingRequests.delete(id)) return;
+        this.send({ _tag: "Interrupt", requestId: id });
+        reject(new Error(`Timed out waiting for ${method}.`));
+      }, timeoutMs);
+      this.pendingRequests.set(id, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer,
+      });
+      this.send({ _tag: "Request", id, tag: method, payload, headers: [] });
+    });
   }
 
   private setState(state: ConnectionState): void {
@@ -265,6 +294,14 @@ export class RpcClient extends EventEmitter {
         return;
       }
       case "Exit": {
+        const pending = this.pendingRequests.get(frame.requestId);
+        if (pending) {
+          this.pendingRequests.delete(frame.requestId);
+          clearTimeout(pending.timer);
+          if (frame.exit?._tag === "Success") pending.resolve(frame.exit.value);
+          else pending.reject(new Error(describeFailure(frame.exit)));
+          return;
+        }
         const sub = this.byRequestId.get(frame.requestId);
         this.byRequestId.delete(frame.requestId);
         if (!sub || sub.requestId !== frame.requestId) return;
@@ -300,6 +337,11 @@ export class RpcClient extends EventEmitter {
     const ws = this.ws;
     this.ws = undefined;
     this.byRequestId.clear();
+    for (const pending of this.pendingRequests.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("Connection to T3 closed."));
+    }
+    this.pendingRequests.clear();
     for (const sub of this.subs.values()) {
       sub.requestId = undefined;
       clearTimeout(sub.retryTimer);

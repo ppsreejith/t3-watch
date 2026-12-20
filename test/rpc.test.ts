@@ -130,3 +130,25 @@ test("protocol mismatch (HTTP 426) is fatal and auth failure (401) triggers toke
   fake.wss.close();
   fake.server.close();
 });
+
+test("unary read-only request resolves on Exit Success and rejects on Exit Failure or mutating methods", async () => {
+  const fake = await fakeT3((ws, frame) => {
+    if (frame.tag === METHODS.getTurnItem && frame.payload?.itemId === "ok") {
+      ws.send(JSON.stringify({ _tag: "Exit", requestId: frame.id, exit: { _tag: "Success", value: { item: { id: "ok", output: "hello" } } } }));
+    } else {
+      ws.send(JSON.stringify({ _tag: "Exit", requestId: frame.id, exit: { _tag: "Failure", cause: { message: "not found" } } }));
+    }
+  });
+  const client = new RpcClient({ resolve: () => ({ url: `ws://127.0.0.1:${fake.port}/ws?orchestrationProtocol=2`, token: "t" }) });
+  client.start();
+  await waitFor(() => client.state.kind === "open");
+
+  const ok = await client.request<{ item: { id: string; output: string } }>(METHODS.getTurnItem, { threadId: "t1", itemId: "ok" });
+  assert.equal(ok.item.output, "hello");
+  await assert.rejects(() => client.request(METHODS.getTurnItem, { threadId: "t1", itemId: "missing" }), /not found/);
+  assert.throws(() => client.request("orchestration.dispatchCommand" as any, {}), /read-only/);
+
+  client.close();
+  fake.wss.close();
+  fake.server.close();
+});

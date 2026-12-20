@@ -100,6 +100,10 @@ const MESSAGE_TYPES = new Set([
   "error",
   "approval_request",
   "user_input_request",
+  "secret_request",
+  "link_request",
+  "feedback_request",
+  "handoff_request",
   "proposed_plan",
   "todo_list",
 ]);
@@ -113,7 +117,7 @@ export function isVisible(item: TurnItem): boolean {
   if (HIDDEN_TYPES.has(item.type)) return false;
   if (item.type === "assistant_message") return Boolean(item.streaming || (typeof item.text === "string" && item.text.trim()));
   if (item.type === "reasoning") return Boolean(item.streaming || (typeof item.text === "string" && item.text.trim()));
-  if (item.type === "notification") return Boolean(str(item.title ?? item.message ?? item.text));
+  if (item.type === "notification") return Boolean(str(item.summary ?? item.title ?? item.message ?? item.text ?? item.detail));
   if (["system_notice", "run_interrupt_request", "run_interrupt_result"].includes(item.type)) return Boolean(str(item.message));
   return true;
 }
@@ -189,6 +193,25 @@ export function messageBlocks(item: TurnItem): Block[] {
       const asked = questions.map((q) => str(q.question ?? q.prompt ?? q.header ?? q)).join(" / ") || "Input requested";
       return [{ prefix: "? ", text: oneLine(sanitize(asked), 400), style: isLive(item) ? "warn" : "dim" }];
     }
+    case "secret_request": {
+      const who = str(item.label) || "secret";
+      const why = str(item.reason);
+      const pending = item.secretStatus === "pending" || isLive(item);
+      return [{ prefix: "⚠ ", text: `Secret ${pending ? "requested" : "request"}: ${oneLine(sanitize(why ? `${who} — ${why}` : who), 400)}`, style: pending ? "warn" : "dim" }];
+    }
+    case "link_request": {
+      const target = str(item.url ?? item.hint ?? item.label) || "environment";
+      const why = str(item.reason);
+      const pending = item.linkStatus === "pending" || isLive(item);
+      return [{ prefix: "⚠ ", text: `Link ${pending ? "requested" : "request"}: ${oneLine(sanitize(why ? `${target} — ${why}` : target), 400)}`, style: pending ? "warn" : "dim" }];
+    }
+    case "feedback_request":
+    case "handoff_request": {
+      const kind = item.type === "feedback_request" ? "Feedback" : "Handoff";
+      const detail = str(item.reason ?? item.prompt ?? item.title ?? item.message) || kind.toLowerCase();
+      const pending = isLive(item);
+      return [{ prefix: "⚠ ", text: `${kind} ${pending ? "requested" : "request"}: ${oneLine(sanitize(detail), 400)}`, style: pending ? "warn" : "dim" }];
+    }
     case "todo_list": {
       const steps = Array.isArray(item.steps) ? (item.steps as Array<Record<string, unknown>>) : [];
       const blocks: Block[] = [{ prefix: "☰ ", text: "Plan", style: "tool" }];
@@ -251,8 +274,12 @@ export function stepSummary(item: TurnItem): Block {
       return { prefix: "⋯ ", text: "Context compacted", style: "dim" };
     case "handoff":
       return { prefix: "⇄ ", text: `Handoff → ${str(item.toModel) || str(item.toProviderInstanceId)}`, style: "dim" };
+    case "notification": {
+      const message = str(item.summary ?? item.title ?? item.message ?? item.text ?? item.detail) || "notification";
+      return { prefix: "• ", text: oneLine(sanitize(message), 300), style: item.outcome === "failed" ? "toolErr" : "dim" };
+    }
     default: {
-      const message = str(item.message ?? item.title ?? item.text) || item.type;
+      const message = str(item.summary ?? item.message ?? item.title ?? item.text) || item.type;
       return { prefix: "• ", text: oneLine(sanitize(message), 300), style: "dim" };
     }
   }
@@ -261,8 +288,10 @@ export function stepSummary(item: TurnItem): Block {
 /** Everything known about a step, shown when the user expands it. */
 export function stepDetail(item: TurnItem): Block[] {
   const summary = stepSummary(item);
-  const outputBlocks = (output: unknown): Block[] => {
-    if (typeof output !== "string" || !output.trim()) return [];
+  const outputBlocks = (output: unknown, omitted?: boolean): Block[] => {
+    if (typeof output !== "string" || !output.trim()) {
+      return omitted ? [{ prefix: "│ ", text: "(output omitted by T3)", style: "dim" }] : [];
+    }
     const { lines, dropped } = tail(output, DETAIL_TAIL_LINES);
     const blocks: Block[] = dropped > 0 ? [{ prefix: "│ ", text: `… ${dropped} earlier lines`, style: "dim" }] : [];
     for (const line of lines) blocks.push({ prefix: "│ ", text: line, style: "dim" });
@@ -270,15 +299,19 @@ export function stepDetail(item: TurnItem): Block[] {
   };
   switch (item.type) {
     case "reasoning":
-      return [{ prefix: "∴ ", text: clip(sanitize(str(item.text)), MAX_TEXT_CHARS) + (item.streaming ? " ▍" : ""), style: "reasoning" }];
+      return [
+        { prefix: "∴ ", text: clip(sanitize(str(item.text)), MAX_TEXT_CHARS) + (item.streaming ? " ▍" : ""), style: "reasoning" },
+        ...(item.textOmitted ? [{ prefix: "  ", text: "(full reasoning omitted by T3)", style: "dim" as Style }] : []),
+      ];
     case "command_execution":
       return [
         { ...summary, text: `$ ${clip(sanitize(str(item.input)), 4000)}` },
-        ...outputBlocks(item.output),
+        ...outputBlocks(item.output, Boolean(item.outputOmitted)),
       ];
     case "dynamic_tool": {
       const input = typeof item.input === "string" ? item.input : JSON.stringify(item.input ?? {}, null, 2);
-      return [summary, { prefix: "  ", text: clip(sanitize(input), 4000), style: "dim" }, ...outputBlocks(item.output)];
+      const outputText = typeof item.output === "string" ? item.output : item.output == null ? undefined : JSON.stringify(item.output, null, 2);
+      return [summary, { prefix: "  ", text: clip(sanitize(input), 4000), style: "dim" }, ...outputBlocks(outputText, Boolean(item.outputOmitted))];
     }
     case "file_change": {
       const diff = str(item.diffStr) || (item.newStr ? `${str(item.oldStr)}\n→\n${str(item.newStr)}` : "");
@@ -289,8 +322,16 @@ export function stepDetail(item: TurnItem): Block[] {
       return [
         summary,
         { prefix: "  ", text: clip(sanitize(str(item.prompt)), 4000), style: "dim" },
-        ...(result ? [{ prefix: "→ ", text: clip(sanitize(result), 8000), style: "plain" as Style }] : []),
+        ...(result
+          ? [{ prefix: "→ ", text: clip(sanitize(result), 8000), style: "plain" as Style }]
+          : item.resultOmitted
+            ? [{ prefix: "→ ", text: "(result omitted by T3)", style: "dim" as Style }]
+            : []),
       ];
+    }
+    case "notification": {
+      const detail = typeof item.detail === "string" ? item.detail.trim() : "";
+      return detail ? [summary, ...outputBlocks(detail)] : [summary];
     }
     default:
       return [summary];
@@ -383,7 +424,7 @@ export function providerLabel(instanceId: string | undefined, providers?: Map<st
   return providers?.get(instanceId)?.displayName ?? instanceId;
 }
 
-const RESTING_STATUSES = ["idle", "completed", "failed", "cancelled", "interrupted"];
+const RESTING_STATUSES = ["idle", "completed", "failed", "cancelled", "interrupted", "rolled_back"];
 
 export const isActiveStatus = (status: string | undefined): boolean => !RESTING_STATUSES.includes(status ?? "idle");
 
@@ -396,6 +437,10 @@ export function threadStatus(thread: ShellThread | undefined): { label: string; 
     case "idle":
     case "completed":
       return { label: "Idle", tone: "dim" };
+    case "rolled_back":
+      return { label: "Rolled back", tone: "dim" };
+    case "waiting":
+      return { label: thread.blockedOnThreadWait ? "Waiting on thread" : "Waiting", tone: "info" };
     case "failed":
       return { label: "Failed", tone: "bad" };
     case "cancelled":
@@ -428,13 +473,23 @@ export function threadActivity(state: ThreadState, thread: ShellThread | undefin
         return { label: "Subagent working", tone: "info" };
       case "approval_request":
       case "user_input_request":
+      case "secret_request":
+      case "link_request":
+      case "feedback_request":
+      case "handoff_request":
         return { label: "Waiting for approval/input", tone: "warn" };
       default:
         break;
     }
   }
+  if (thread?.blockedOnThreadWait) return { label: "Waiting on thread", tone: "info" };
+  if (thread?.status === "waiting") {
+    const bg = thread.pendingBackgroundTasks?.length ?? 0;
+    return { label: bg > 0 ? `Waiting (${bg} background)` : "Waiting", tone: "info" };
+  }
   if (isActiveStatus(thread?.status)) return { label: "Working", tone: "good" };
   if (thread?.status === "failed") return { label: "Failed", tone: "bad" };
+  if (thread?.status === "rolled_back") return { label: "Rolled back", tone: "dim" };
   return { label: "Waiting", tone: "dim" };
 }
 
@@ -519,8 +574,12 @@ export function usageLines(
     return lines;
   }
   const limits = provider.usageLimits;
-  if (!limits || (limits.windows.length === 0 && !limits.unavailable)) {
+  if (!limits || (limits.windows.length === 0 && !limits.unavailable && !limits.needsUsageAccess)) {
     lines.push({ parts: [[options?.loading ? (options.loadingLabel ?? "Fetching usage…") : "No usage data yet", "dim"]] });
+    return lines;
+  }
+  if (limits.needsUsageAccess && limits.windows.length === 0) {
+    lines.push({ parts: [["Allow usage access in T3", "warn"]] });
     return lines;
   }
   if (limits.unavailable) {

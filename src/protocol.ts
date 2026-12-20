@@ -7,11 +7,12 @@
 
 export const ORCHESTRATION_PROTOCOL_VERSION = 2;
 
-/** Every RPC t3-watch may call. All are streaming reads gated by the `orchestration:read` scope. */
+/** Every RPC t3-watch may call. All are read-only and gated by the `orchestration:read` scope. */
 export const METHODS = {
   subscribeShell: "orchestration.subscribeShell",
   subscribeThread: "orchestration.subscribeThread",
   subscribeServerConfig: "subscribeServerConfig",
+  getTurnItem: "orchestration.getTurnItem",
 } as const;
 
 export type ReadOnlyMethod = (typeof METHODS)[keyof typeof METHODS];
@@ -37,8 +38,12 @@ export interface ShellThread {
   branch?: string | null;
   status?: string;
   activityRunStatus?: string | null;
+  blockedOnThreadWait?: boolean;
+  pendingBackgroundTasks?: unknown[];
   pendingRuntimeRequest?: { kind?: string; blocking?: boolean } | null;
   lastError?: unknown;
+  lastErrorClass?: string | null;
+  usageLimitResetAt?: string | null;
   lineage?: {
     parentThreadId?: string | null;
     relationshipToParent?: string | null;
@@ -92,6 +97,14 @@ export interface TurnItem {
   updatedAt?: string;
   text?: string;
   streaming?: boolean;
+  messageId?: string;
+  subagentId?: string;
+  outputOmitted?: boolean;
+  textOmitted?: boolean;
+  promptOmitted?: boolean;
+  resultOmitted?: boolean;
+  summary?: string;
+  detail?: string;
   [field: string]: unknown;
 }
 
@@ -106,6 +119,8 @@ export interface ThreadProjection {
   thread?: AppThread;
   turnItems?: TurnItem[];
   visibleTurnItems?: Array<{ item?: TurnItem } & Partial<TurnItem>>;
+  messages?: Array<{ id?: string; text?: string }>;
+  subagents?: Array<{ id?: string; prompt?: string; result?: string | null }>;
 }
 
 export interface DomainEvent {
@@ -140,6 +155,7 @@ export interface UsageLimits {
   checkedAt?: string;
   windows: UsageWindow[];
   resetCredits?: { availableCount: number; nextExpiresAt?: string };
+  needsUsageAccess?: boolean;
   unavailable?: { reason: string; message?: string };
 }
 

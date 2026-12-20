@@ -1,7 +1,7 @@
-import { METHODS, type ProviderStatus, type ServerConfigStreamItem, type ShellStreamItem, type ThreadStreamItem } from "./protocol.js";
+import { METHODS, type ProviderStatus, type ServerConfigStreamItem, type ShellStreamItem, type ThreadStreamItem, type TurnItem } from "./protocol.js";
 import type { ConnectionState, RpcClient } from "./rpc.js";
-import { ProvidersState, ShellState, ThreadState } from "./store.js";
-import { AgyUsagePoller, mergeAntigravityUsage } from "./agy.js";
+import { hasOmittedBody, ProvidersState, ShellState, ThreadState } from "./store.js";
+import { AgyUsagePoller, hasT3GeminiUsage, mergeAntigravityUsage } from "./agy.js";
 import { allocateUsageHeights, label, lastActive, providerLabel, threadActivity, threadStatus, usageLines, type UsageLine, type UsageProviderId } from "./format.js";
 import { isSettled, isSubagent, listThreads, pickThreads, recentColumns, resolveThreadIds, shortId } from "./select.js";
 import { ACTIVE_BACKGROUND, RESET, PAINT, cell, highlight, padded, paint, withBackground, type Part } from "./render.js";
@@ -129,6 +129,7 @@ export class Dashboard {
   private readonly shell = new ShellState();
   private readonly providers = new ProvidersState();
   private readonly agyPoller = new AgyUsagePoller(() => this.scheduleRender());
+  private readonly fetchingItems = new Set<string>();
   private columns: Column[] = [];
   private selected = 0;
   private offset = 0;
@@ -450,7 +451,7 @@ export class Dashboard {
         this.repick = this.selection.mode !== "ids";
         this.setNotice("Reconnecting and refreshing…", "info");
         this.client.reconnectNow();
-        if (this.usage && this.shouldShowAntigravity()) this.agyPoller.refresh(true);
+        if (this.usage && this.needsAgyFallback()) this.agyPoller.refresh(true);
         return;
       case "p":
         this.openPicker();
@@ -534,11 +535,30 @@ export class Dashboard {
     if (this.search?.column === column) this.search.revealed = [];
   }
 
+  private fetchItemIfOmitted(column: Column, item: TurnItem | undefined): void {
+    if (!item || !hasOmittedBody(item) || this.client.state.kind !== "open") return;
+    const key = `${column.threadId}|${item.id}`;
+    if (this.fetchingItems.has(key)) return;
+    this.fetchingItems.add(key);
+    this.client
+      .request<{ item?: TurnItem }>(METHODS.getTurnItem, { threadId: column.threadId, itemId: item.id })
+      .then((res) => {
+        if (res?.item && column.state.hydrateItem(res.item)) this.scheduleRender();
+      })
+      .catch(() => {
+        // Older T3 servers without getTurnItem or transient disconnects fall back to the omitted hint.
+      })
+      .finally(() => {
+        this.fetchingItems.delete(key);
+      });
+  }
+
   private toggleFocused(column: Column): void {
     this.releaseSearchFolds(column);
     this.refold(column, (layout, focus) => {
       const entry = layout.entries[focus];
       column.transcript.toggle(entry);
+      if (entry.kind === "step" && column.transcript.isExpanded(entry)) this.fetchItemIfOmitted(column, entry.item);
       return entry.key;
     });
   }
@@ -660,6 +680,7 @@ export class Dashboard {
     const item = matches[index];
     search.current = item.id;
     search.revealed = revealItem(column.transcript, column.state, item, query);
+    this.fetchItemIfOmitted(column, item);
     const layout = this.layoutOf(column);
     const entry = focusIndex(layout, item.id);
     const hits = occurrences(layout, entry, query);
@@ -877,10 +898,11 @@ export class Dashboard {
 
     if (usageOn) {
       const showAgy = this.shouldShowAntigravity();
+      const agyViaCli = showAgy && !hasT3GeminiUsage(this.findProvider("antigravity")) && Boolean(this.agyPoller.limits?.windows.length);
       titles.push(padded([["Usage", "header"]], usageWidth));
       statuses.push(padded([[showAgy ? "Claude · Codex · Gemini" : "Claude /usage · Codex /status", "dim"]], usageWidth));
       bodies.push(this.renderUsage(usageWidth, bodyHeight, showAgy));
-      const footer = !this.providers.loaded ? "waiting for T3…" : showAgy ? "T3 + agy usage" : "as reported by T3";
+      const footer = !this.providers.loaded ? "waiting for T3…" : agyViaCli ? "T3 + agy usage" : "as reported by T3";
       footers.push(padded([[footer, "dim"]], usageWidth));
     }
 
@@ -922,9 +944,13 @@ export class Dashboard {
     return Boolean(this.agyPoller.limits && this.agyPoller.limits.windows.length > 0);
   }
 
+  private needsAgyFallback(): boolean {
+    return this.shouldShowAntigravity() && !hasT3GeminiUsage(this.findProvider("antigravity"));
+  }
+
   private syncAgyPolling(): void {
     const usageVisible = this.usage && (this.stdout.columns || 80) >= 72;
-    this.agyPoller.setActive(usageVisible && this.shouldShowAntigravity());
+    this.agyPoller.setActive(usageVisible && this.needsAgyFallback());
   }
 
   private renderUsage(width: number, height: number, showAgy: boolean): string[] {
@@ -1052,7 +1078,7 @@ export class Dashboard {
       const row = cell(
         [
           [` ${mark.padEnd(4)} `, order >= 0 ? "marker" : "dim"],
-          [`${providerLabel(thread.providerInstanceId, this.providers.providers).padEnd(7)} `, PROVIDER_PAINT(thread.providerInstanceId)],
+          [`${providerLabel(thread.providerInstanceId, this.providers.providers).padEnd(11)} `, PROVIDER_PAINT(thread.providerInstanceId)],
           ["● ", status.tone],
           [status.label.padEnd(16), status.tone],
           [`${lastActive(thread).padEnd(12)} `, "dim"],

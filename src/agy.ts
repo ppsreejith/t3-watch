@@ -154,13 +154,33 @@ export function parseAgyUsage(raw: string, checkedAt = new Date().toISOString())
 }
 
 function normalizeGeminiWindow(window: UsageWindow): UsageWindow {
+  const id = window.id.toLowerCase();
+  if (id === "gemini-5h" || (id.startsWith("gemini-") && window.windowDurationMins === 300)) {
+    return window.label === "5-hour" ? window : { ...window, label: "5-hour" };
+  }
+  if (id === "gemini-weekly" || (id.startsWith("gemini-") && window.windowDurationMins === 10_080)) {
+    return window.label === "Weekly" ? window : { ...window, label: "Weekly" };
+  }
   const label = window.label.replace(/^Gemini\s*[·:-]\s*/i, "").trim() || window.label;
   return label === window.label ? window : { ...window, label };
 }
 
+/** Extracts only Gemini quota windows from T3's Antigravity provider status, dropping `3p-*` buckets. */
+export function extractT3GeminiWindows(provider: ProviderStatus | undefined): UsageWindow[] {
+  return (provider?.usageLimits?.windows ?? [])
+    .filter(isGeminiWindow)
+    .map(normalizeGeminiWindow)
+    .sort((a, b) => windowOrder(a) - windowOrder(b));
+}
+
+export function hasT3GeminiUsage(provider: ProviderStatus | undefined): boolean {
+  return extractT3GeminiWindows(provider).length > 0;
+}
+
 /**
- * Builds the displayed Antigravity `ProviderStatus`, preferring `agy usage --json` Gemini
- * windows and filtering out T3's third-party (`3p-*`) Claude & GPT shared windows.
+ * Builds the displayed Antigravity `ProviderStatus`, preferring T3's native Gemini windows
+ * (T3 Code 0.1.14+), falling back to local `agy usage --json`, and always excluding third-party
+ * (`3p-*`) Claude & GPT shared windows.
  */
 export function mergeAntigravityUsage(
   provider: ProviderStatus | undefined,
@@ -176,14 +196,7 @@ export function mergeAntigravityUsage(
   };
   if (base.enabled === false || base.status === "disabled") return base;
 
-  if (agyLimits && agyLimits.windows.length > 0) {
-    return { ...base, usageLimits: agyLimits };
-  }
-
-  const t3Gemini = (base.usageLimits?.windows ?? [])
-    .filter(isGeminiWindow)
-    .map(normalizeGeminiWindow)
-    .sort((a, b) => windowOrder(a) - windowOrder(b));
+  const t3Gemini = extractT3GeminiWindows(base);
   if (t3Gemini.length > 0) {
     return {
       ...base,
@@ -194,7 +207,32 @@ export function mergeAntigravityUsage(
     };
   }
 
+  if (agyLimits && agyLimits.windows.length > 0) {
+    return { ...base, usageLimits: agyLimits };
+  }
+
+  if (base.usageLimits?.needsUsageAccess) {
+    return {
+      ...base,
+      usageLimits: {
+        checkedAt: base.usageLimits.checkedAt,
+        windows: [],
+        needsUsageAccess: true,
+      },
+    };
+  }
+
   if (agyLimits) return { ...base, usageLimits: agyLimits };
+  if (base.usageLimits?.unavailable) {
+    return {
+      ...base,
+      usageLimits: {
+        checkedAt: base.usageLimits.checkedAt,
+        windows: [],
+        unavailable: base.usageLimits.unavailable,
+      },
+    };
+  }
   return { ...base, usageLimits: undefined };
 }
 

@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AgyUsagePoller, mergeAntigravityUsage, parseAgyUsage } from "../src/agy.js";
-import { allocateUsageHeights, usageLines } from "../src/format.js";
-import { MAX_THREAD_ITEMS, ThreadState } from "../src/store.js";
+import { AgyUsagePoller, hasT3GeminiUsage, mergeAntigravityUsage, parseAgyUsage } from "../src/agy.js";
+import {
+  allocateUsageHeights,
+  isActiveStatus,
+  isVisible,
+  messageBlocks,
+  stepDetail,
+  stepSummary,
+  threadStatus,
+  usageLines,
+} from "../src/format.js";
+import { hasOmittedBody, MAX_THREAD_ITEMS, ThreadState } from "../src/store.js";
 import { wrapParts } from "../src/text.js";
 
 const SAMPLE_AGY_JSON = JSON.stringify({
@@ -82,7 +91,7 @@ test("parseAgyUsage handles invalid JSON, CLI errors and missing Gemini buckets"
   assert.equal(onlyThirdParty?.unavailable?.reason, "noGeminiQuota");
 });
 
-test("mergeAntigravityUsage drops T3 3p-* windows and prefers agy Gemini windows", () => {
+test("mergeAntigravityUsage prefers T3 native Gemini windows, falls back to agy, and drops 3p-*", () => {
   const t3Provider = {
     instanceId: "antigravity",
     driver: "antigravity",
@@ -99,10 +108,11 @@ test("mergeAntigravityUsage drops T3 3p-* windows and prefers agy Gemini windows
   };
 
   // Before agy finishes, T3's 3p-* windows are hidden rather than shown as Gemini usage.
+  assert.equal(hasT3GeminiUsage(t3Provider), false);
   const pending = mergeAntigravityUsage(t3Provider, undefined);
   assert.equal(pending?.usageLimits, undefined);
 
-  // Once agy returns Gemini windows, those are displayed.
+  // When T3 has no Gemini windows, agy CLI provides the fallback.
   const agyLimits = parseAgyUsage(SAMPLE_AGY_JSON, "2026-12-16T08:40:00Z");
   const merged = mergeAntigravityUsage(t3Provider, agyLimits);
   assert.deepEqual(
@@ -110,21 +120,38 @@ test("mergeAntigravityUsage drops T3 3p-* windows and prefers agy Gemini windows
     ["gemini-5h", "gemini-weekly"],
   );
 
-  // If T3 itself ever reports gemini-* windows, use them as fallback when agy hasn't returned.
+  // When T3 0.1.14+ reports native gemini-* windows, prefer T3 directly and normalize labels.
   const t3WithGemini = {
     ...t3Provider,
     usageLimits: {
-      checkedAt: "2026-12-16T08:36:09Z",
+      checkedAt: "2026-12-20T07:30:00Z",
       windows: [
-        { id: "3p-5h", kind: "session", label: "Claude & GPT (shared) · 5-hour", usedPercent: 0 },
-        { id: "gemini-weekly", kind: "weekly", label: "Gemini · Weekly", usedPercent: 15 },
+        { id: "3p-5h", kind: "session", label: "Claude and GPT session", usedPercent: 50, windowDurationMins: 300 },
+        { id: "gemini-weekly", kind: "weekly", label: "Weekly", usedPercent: 15, windowDurationMins: 10_080 },
+        { id: "gemini-5h", kind: "session", label: "Session", usedPercent: 4, windowDurationMins: 300 },
       ],
     },
   };
-  const fallback = mergeAntigravityUsage(t3WithGemini, undefined);
+  assert.equal(hasT3GeminiUsage(t3WithGemini), true);
+  const native = mergeAntigravityUsage(t3WithGemini, agyLimits);
   assert.deepEqual(
-    fallback?.usageLimits?.windows.map((w) => [w.id, w.label]),
-    [["gemini-weekly", "Weekly"]],
+    native?.usageLimits?.windows.map((w) => [w.id, w.label, w.usedPercent]),
+    [
+      ["gemini-5h", "5-hour", 4],
+      ["gemini-weekly", "Weekly", 15],
+    ],
+  );
+
+  // When T3 asks for usage access and agy has no windows, preserve needsUsageAccess cleanly.
+  const needsAccess = mergeAntigravityUsage(
+    { ...t3Provider, usageLimits: { checkedAt: "2026-12-20T07:30:00Z", windows: [], needsUsageAccess: true } },
+    { checkedAt: "2026-12-20T07:30:01Z", windows: [], unavailable: { reason: "probeFailed", message: "Please sign in" } },
+  );
+  assert.equal(needsAccess?.usageLimits?.needsUsageAccess, true);
+  const accessLines = usageLines("antigravity", needsAccess, 28, Date.parse("2026-12-20T07:31:00Z"));
+  assert.deepEqual(
+    accessLines.map((l) => l.parts.map((p) => p[0]).join("")),
+    ["Antigravity · Gemini", "Allow usage access in T3"],
   );
 });
 
@@ -215,4 +242,53 @@ test("wrapParts streaming preserves ASCII fast path, wrapping, newlines and styl
     [["foo ", "strong"], ["bar", "assistant"]],
     [["baz", "assistant"]],
   ]);
+});
+
+test("T3 0.1.17 statuses, notifications, request items, and omitted body hydration", () => {
+  assert.equal(isActiveStatus("rolled_back"), false);
+  assert.deepEqual(threadStatus({ id: "t1", status: "rolled_back" }), { label: "Rolled back", tone: "dim" });
+  assert.deepEqual(threadStatus({ id: "t2", status: "waiting", blockedOnThreadWait: true }), {
+    label: "Waiting on thread",
+    tone: "info",
+  });
+
+  const notif = {
+    id: "n1",
+    type: "notification",
+    ordinal: 1,
+    summary: "Background build finished",
+    detail: "0 errors",
+    outcome: "succeeded",
+  };
+  assert.equal(isVisible(notif), true);
+  assert.equal(stepSummary(notif).text, "Background build finished");
+  assert.equal(stepDetail(notif).some((b) => b.text === "0 errors"), true);
+
+  const secret = { id: "s1", type: "secret_request", ordinal: 2, label: "NPM_TOKEN", reason: "Publish package", secretStatus: "pending" };
+  assert.match(messageBlocks(secret)[0].text, /Secret requested: NPM_TOKEN — Publish package/);
+
+  const state = new ThreadState("t1");
+  state.apply({
+    kind: "snapshot",
+    snapshotSequence: 1,
+    projection: {
+      messages: [{ id: "m1", text: "Hydrated message" }],
+      subagents: [{ id: "sub1", prompt: "Inspect logs", result: "All clean" }],
+      visibleTurnItems: [
+        { item: { id: "i1", type: "assistant_message", ordinal: 1, messageId: "m1", text: "", textOmitted: true } },
+        { item: { id: "i2", type: "subagent", ordinal: 2, subagentId: "sub1", prompt: "", promptOmitted: true, resultOmitted: true } },
+        { item: { id: "i3", type: "command_execution", ordinal: 3, input: "ls", outputOmitted: true } },
+      ],
+    },
+  });
+  assert.equal(state.items.get("i1")?.text, "Hydrated message");
+  assert.equal(hasOmittedBody(state.items.get("i1")!), false);
+  assert.equal(state.items.get("i2")?.prompt, "Inspect logs");
+  assert.equal(state.items.get("i2")?.result, "All clean");
+  assert.equal(hasOmittedBody(state.items.get("i3")!), true);
+  assert.equal(stepDetail(state.items.get("i3")!).some((b) => b.text.includes("output omitted")), true);
+
+  assert.equal(state.hydrateItem({ id: "i3", type: "command_execution", ordinal: 3, input: "ls", output: "README.md\n" }), true);
+  assert.equal(hasOmittedBody(state.items.get("i3")!), false);
+  assert.equal(stepDetail(state.items.get("i3")!).some((b) => b.text === "README.md"), true);
 });

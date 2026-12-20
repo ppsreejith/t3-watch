@@ -68,6 +68,38 @@ export class ShellState {
 /** Bounds memory for very long conversations; the oldest items are dropped first. */
 export const MAX_THREAD_ITEMS = 3000;
 
+/** True when T3 withheld part of an item's body on the wire and `getTurnItem` can fetch it. */
+export function hasOmittedBody(item: TurnItem): boolean {
+  return Boolean(item.outputOmitted || item.textOmitted || item.promptOmitted || item.resultOmitted);
+}
+
+function hydrateFromProjection(
+  item: TurnItem,
+  messages: Map<string, string>,
+  subagents: Map<string, { prompt?: string; result?: string | null }>,
+): TurnItem {
+  let next = item;
+  if (next.textOmitted && next.messageId && messages.has(next.messageId)) {
+    next = { ...next, text: messages.get(next.messageId)!, textOmitted: undefined };
+  }
+  if ((next.promptOmitted || next.resultOmitted) && next.subagentId) {
+    const sub = subagents.get(next.subagentId);
+    if (sub) {
+      const patched: TurnItem = { ...next };
+      if (patched.promptOmitted && typeof sub.prompt === "string") {
+        patched.prompt = sub.prompt;
+        patched.promptOmitted = undefined;
+      }
+      if (patched.resultOmitted && typeof sub.result === "string") {
+        patched.result = sub.result;
+        patched.resultOmitted = undefined;
+      }
+      next = patched;
+    }
+  }
+  return next;
+}
+
 /** One conversation kept in sync with `orchestration.subscribeThread`. */
 export class ThreadState {
   readonly items = new Map<string, TurnItem>();
@@ -87,11 +119,21 @@ export class ThreadState {
       const snapshot = item as Extract<ThreadStreamItem, { kind: "snapshot" }>;
       const projection = snapshot.projection ?? {};
       this.items.clear();
+      const messages = new Map<string, string>();
+      for (const msg of projection.messages ?? []) {
+        if (typeof msg?.id === "string" && typeof msg.text === "string") messages.set(msg.id, msg.text);
+      }
+      const subagents = new Map<string, { prompt?: string; result?: string | null }>();
+      for (const sub of projection.subagents ?? []) {
+        if (typeof sub?.id === "string") subagents.set(sub.id, sub);
+      }
       const visible = projection.visibleTurnItems;
       const source = visible
         ? visible.map((entry) => (entry.item ?? entry) as TurnItem)
         : (projection.turnItems ?? []);
-      for (const turnItem of source) if (turnItem?.id) this.items.set(turnItem.id, turnItem);
+      for (const turnItem of source) {
+        if (turnItem?.id) this.items.set(turnItem.id, hydrateFromProjection(turnItem, messages, subagents));
+      }
       if (projection.thread) {
         this.title = projection.thread.title ?? this.title;
         this.providerInstanceId = projection.thread.providerInstanceId ?? this.providerInstanceId;
@@ -129,6 +171,24 @@ export class ThreadState {
         }
         return false;
     }
+  }
+
+  /** Merges a full item fetched via `orchestration.getTurnItem` if the item is still present. */
+  hydrateItem(full: TurnItem): boolean {
+    if (!full?.id) return false;
+    const existing = this.items.get(full.id);
+    if (!existing) return false;
+    if (existing.updatedAt && full.updatedAt && full.updatedAt < existing.updatedAt) return false;
+    this.items.set(full.id, {
+      ...existing,
+      ...full,
+      outputOmitted: full.outputOmitted ? true : undefined,
+      textOmitted: full.textOmitted ? true : undefined,
+      promptOmitted: full.promptOmitted ? true : undefined,
+      resultOmitted: full.resultOmitted ? true : undefined,
+    });
+    this.changed();
+    return true;
   }
 
   sorted(): TurnItem[] {
