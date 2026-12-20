@@ -120,7 +120,7 @@ export interface ThreadProjection {
   turnItems?: TurnItem[];
   visibleTurnItems?: Array<{ item?: TurnItem } & Partial<TurnItem>>;
   messages?: Array<{ id?: string; text?: string }>;
-  subagents?: Array<{ id?: string; prompt?: string; result?: string | null }>;
+  subagents?: Array<{ id?: string; prompt?: string; result?: string | null; promptOmitted?: boolean; resultOmitted?: boolean }>;
 }
 
 export interface DomainEvent {

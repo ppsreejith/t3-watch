@@ -145,7 +145,8 @@ export function parseArgs(argv: string[]): CliArgs {
         args.doctor = true;
         break;
       case "--print":
-        args.print = value();
+        args.print = value().trim();
+        if (!args.print) throw new Error("--print needs a non-empty thread id");
         break;
       case "--":
         args.ids.push(...argv.slice(i + 1));
@@ -215,7 +216,7 @@ export async function main(argv: string[]): Promise<void> {
     return;
   }
   if (args.list) return runList(client, { subagents: args.subagents, settled: args.settled });
-  if (args.print) return runPrint(client, args.print);
+  if (args.print !== undefined) return runPrint(client, args.print);
 
   if (!process.stdout.isTTY || !process.stdin.isTTY) {
     throw new Error("the dashboard needs an interactive terminal (try --list, --print <id> or --doctor)");

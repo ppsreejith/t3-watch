@@ -199,6 +199,9 @@ export class RpcClient extends EventEmitter {
       const status = response.statusCode ?? 0;
       let body = "";
       response.on("error", (err) => fail(err.message || `HTTP ${status}`));
+      response.on("close", () => {
+        if (!settled && !response.complete) fail(`HTTP ${status}`);
+      });
       response.on("data", (chunk: Buffer) => {
         if (body.length < 4096) body += chunk.toString("utf8");
       });
@@ -308,6 +311,7 @@ export class RpcClient extends EventEmitter {
         sub.requestId = undefined;
         const failure = frame.exit?._tag === "Failure" ? describeFailure(frame.exit) : undefined;
         sub.handlers.onExit?.(failure);
+        if (this.stopped || this.subs.get(sub.key) !== sub) return;
         // Streams are meant to stay open: re-subscribe with backoff while still wanted.
         sub.failures += 1;
         const delay = Math.min(30_000, this.opts.streamRetryMs * 2 ** Math.min(sub.failures - 1, 4));

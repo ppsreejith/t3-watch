@@ -50,7 +50,7 @@ const prefix = (lines: Line[], first: Span, rest: Span): Line[] =>
   (lines.length > 0 ? lines : [[]]).map((line, i) => [i === 0 ? first : rest, ...line]);
 
 function codeBlock(token: Tokens.Code, width: number): Line[] {
-  const inner = Math.max(4, width - 2);
+  const inner = Math.max(1, width - 2);
   const lines: Line[] = [];
   for (const source of token.text.split("\n")) {
     for (const wrapped of wrapParts([[source || " ", "codeBlock"]], inner)) {
@@ -63,9 +63,11 @@ function codeBlock(token: Tokens.Code, width: number): Line[] {
   return lines;
 }
 
+const flattenCell = (spans: Span[]): Span[] => spans.map(([text, style]): Span => [text.replace(/\n+/g, " "), style]);
+
 function table(token: Tokens.Table, width: number): Line[] {
-  const header = token.header.map((cell) => inline(cell.tokens, ["th"]));
-  const rows = token.rows.map((row) => row.map((cell) => inline(cell.tokens, [])));
+  const header = token.header.map((cell) => flattenCell(inline(cell.tokens, ["th"])));
+  const rows = token.rows.map((row) => row.map((cell) => flattenCell(inline(cell.tokens, []))));
   const widths = header.map((cell, c) => Math.max(1, spansWidth(cell), ...rows.map((row) => (row[c] ? spansWidth(row[c]) : 0))));
   const fits = widths.reduce((sum, w) => sum + w, 0) + 3 * (widths.length - 1) <= width;
   if (fits) {
@@ -103,7 +105,7 @@ function block(token: Token, width: number): Line[] {
     case "code":
       return codeBlock(token as Tokens.Code, width);
     case "blockquote": {
-      const inner = blocks((token as Tokens.Blockquote).tokens, width - 2).map((line) =>
+      const inner = blocks((token as Tokens.Blockquote).tokens, Math.max(4, width - 2)).map((line) =>
         line.map(([text, style]): Span => [text, style === "assistant" ? "quote" : `${style}+quote`]),
       );
       return prefix(inner, ["│ ", "quote"], ["│ ", "quote"]);
@@ -115,7 +117,7 @@ function block(token: Token, width: number): Line[] {
         const marker = item.task ? (item.checked ? "☑ " : "☐ ") : list.ordered ? `${Number(list.start || 1) + i}. ` : "• ";
         const indent = textWidth(marker);
         if (list.loose && i > 0) lines.push([]);
-        lines.push(...prefix(blocks(item.tokens, width - indent, !list.loose), [marker, "bullet"], [" ".repeat(indent), "assistant"]));
+        lines.push(...prefix(blocks(item.tokens, Math.max(4, width - indent), !list.loose), [marker, "bullet"], [" ".repeat(indent), "assistant"]));
       });
       return lines;
     }

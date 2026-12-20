@@ -91,6 +91,7 @@ const ESCAPES: Array<[string, KeyName]> = [
   // Shift+←/→ (xterm, iTerm2, Terminal.app, kitty).
   ["\x1b[1;2D", "shift-left"], ["\x1b[1;2C", "shift-right"], ["\x1b[2D", "shift-left"], ["\x1b[2C", "shift-right"],
 ];
+const SPECIAL_KEYS: ReadonlySet<string> = new Set([...ESCAPES.map((e) => e[1]), "escape"]);
 
 /** Splits a raw stdin chunk into key names and printable characters. */
 export function parseKeys(data: string): string[] {
@@ -128,6 +129,7 @@ export class Dashboard {
   private readonly shell = new ShellState();
   private readonly providers = new ProvidersState();
   private readonly fetchingItems = new Set<string>();
+  private readonly hydratedVersions = new Map<string, string>();
   private columns: Column[] = [];
   private selected = 0;
   private offset = 0;
@@ -138,6 +140,7 @@ export class Dashboard {
   private usage: boolean;
   private initialized = false;
   private repick = false;
+  private needsClear = false;
   private notice: { text: string; tone: string; at: number } | undefined;
   private previous: string[] = [];
   private renderTimer: NodeJS.Timeout | undefined;
@@ -162,9 +165,8 @@ export class Dashboard {
     this.stdin.resume();
     this.stdin.on("data", (data: string) => this.onInput(data));
     this.stdout.on("resize", () => {
-      this.previous = [];
-      this.stdout.write("\x1b[2J");
-      this.render();
+      this.needsClear = true;
+      this.scheduleRender();
     });
     process.on("exit", () => this.restore());
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => this.quit(0));
@@ -175,7 +177,10 @@ export class Dashboard {
     });
 
     this.client.on("state", (state: ConnectionState) => {
-      if (state.kind === "open" && this.selection.mode !== "ids" && this.options.follow) this.repick = true;
+      if (state.kind === "open") {
+        if (this.selection.mode !== "ids" && this.options.follow) this.repick = true;
+        for (const column of this.columns) this.hydrateExpanded(column);
+      }
       this.scheduleRender();
     });
     this.client.on("warning", (text: string) => this.setNotice(text, "warn"));
@@ -201,7 +206,10 @@ export class Dashboard {
     });
     this.client.start();
     this.tickTimer = setInterval(() => {
-      if (this.client.state.kind === "waiting" || Date.now() - this.lastRender > 15_000) this.scheduleRender();
+      const now = Date.now();
+      const noticeExpired = this.notice !== undefined && now - this.notice.at >= 8_000;
+      if (noticeExpired) this.notice = undefined;
+      if (noticeExpired || this.client.state.kind === "waiting" || now - this.lastRender > 15_000) this.scheduleRender();
     }, 1_000);
     this.render();
   }
@@ -224,7 +232,9 @@ export class Dashboard {
     try {
       this.stdin.setRawMode?.(false);
     } catch {}
-    this.stdout.write(`${RESET}\x1b[?7h\x1b[?25h\x1b[?1049l`);
+    try {
+      this.stdout.write(`${RESET}\x1b[?7h\x1b[?25h\x1b[?1049l`);
+    } catch {}
   }
 
   private setNotice(text: string, tone: string): void {
@@ -303,7 +313,11 @@ export class Dashboard {
     const existing = new Map(this.columns.map((c) => [c.threadId, c]));
     const keep = new Set(ids);
     for (const column of this.columns) {
-      if (!keep.has(column.threadId)) this.client.unsubscribe(`thread:${column.threadId}`);
+      if (!keep.has(column.threadId)) {
+        this.client.unsubscribe(`thread:${column.threadId}`);
+        const prefix = `${column.threadId}|`;
+        for (const key of this.hydratedVersions.keys()) if (key.startsWith(prefix)) this.hydratedVersions.delete(key);
+      }
     }
     if (this.search && !keep.has(this.search.column.threadId)) this.search = undefined;
     this.columns = ids.map((id) => existing.get(id) ?? this.createColumn(id));
@@ -332,7 +346,9 @@ export class Dashboard {
         onValues: (values) => {
           let changed = false;
           for (const value of values) if (column.state.apply(value as ThreadStreamItem)) changed = true;
-          if (changed) this.scheduleRender();
+          if (!changed) return;
+          this.hydrateExpanded(column);
+          this.scheduleRender();
         },
         onExit: (failure) => {
           column.state.error = failure ?? "stream ended; resubscribing";
@@ -530,12 +546,16 @@ export class Dashboard {
   private fetchItemIfOmitted(column: Column, item: TurnItem | undefined): void {
     if (!item || !hasOmittedBody(item) || this.client.state.kind !== "open") return;
     const key = `${column.threadId}|${item.id}`;
-    if (this.fetchingItems.has(key)) return;
+    const ver = item.updatedAt ?? "";
+    if (this.fetchingItems.has(key) || this.hydratedVersions.get(key) === ver) return;
     this.fetchingItems.add(key);
     this.client
       .request<{ item?: TurnItem }>(METHODS.getTurnItem, { threadId: column.threadId, itemId: item.id })
       .then((res) => {
-        if (res?.item && column.state.hydrateItem(res.item)) this.scheduleRender();
+        if (res?.item) {
+          this.hydratedVersions.set(key, res.item.updatedAt ?? ver);
+          if (column.state.hydrateItem(res.item)) this.scheduleRender();
+        }
       })
       .catch(() => {
         // Older T3 servers without getTurnItem or transient disconnects fall back to the omitted hint.
@@ -543,6 +563,14 @@ export class Dashboard {
       .finally(() => {
         this.fetchingItems.delete(key);
       });
+  }
+
+  private hydrateExpanded(column: Column): void {
+    for (const item of column.state.items.values()) {
+      if (hasOmittedBody(item) && column.transcript.isExpanded({ key: item.id, kind: "step" })) {
+        this.fetchItemIfOmitted(column, item);
+      }
+    }
   }
 
   private toggleFocused(column: Column): void {
@@ -610,7 +638,7 @@ export class Dashboard {
         search.query = "";
         return this.jumpToMatch("origin");
       default:
-        if (key.length > 0 && key >= " " && ![...ESCAPES.map((e) => e[1]), "escape"].includes(key as KeyName)) {
+        if (key.length > 0 && key >= " " && !SPECIAL_KEYS.has(key)) {
           search.query += key;
           this.jumpToMatch("origin");
         }
@@ -794,6 +822,11 @@ export class Dashboard {
       lines = this.renderDashboard(width, height);
     }
     let buffer = "";
+    if (this.needsClear) {
+      this.needsClear = false;
+      this.previous = [];
+      buffer = "\x1b[2J";
+    }
     for (let i = 0; i < lines.length; i++) {
       if (lines[i] !== this.previous[i]) buffer += `\x1b[${i + 1};1H${lines[i]}${RESET}`;
     }
@@ -861,7 +894,7 @@ export class Dashboard {
       if (!column.stick) column.top = top;
       const search = this.search?.column === column && this.search.query ? this.search : undefined;
       const query = search ? makeQuery(search.query) : undefined;
-      // The active match is the first hit inside the entry n/N last jumped to.
+      // The active match is the current hit (`search.occurrence`) inside the matched entry.
       const currentEntry = search?.current === undefined ? undefined : layout.index.get(search.current);
       const currentHits = currentEntry === undefined || !query ? [] : occurrences(layout, currentEntry, query);
       const currentHit = search && currentHits.length > 0 ? currentHits[Math.min(search.occurrence, currentHits.length - 1)] : undefined;

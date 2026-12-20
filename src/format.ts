@@ -1,7 +1,7 @@
 import type { ProviderStatus, ShellThread, TurnItem, UsageWindow } from "./protocol.js";
 import type { ThreadState } from "./store.js";
 import { renderMarkdown } from "./markdown.js";
-import { clip, sanitize, textWidth, wrapText, type Span } from "./text.js";
+import { clip, fit, sanitize, textWidth, wrapText, type Span } from "./text.js";
 
 export type Style =
   | "plain"
@@ -80,14 +80,14 @@ const INPUT_KEYS = ["command", "file_path", "path", "pattern", "url", "query", "
 /** Short human summary of a tool's input object. */
 export function summarizeInput(input: unknown): string {
   if (input == null) return "";
-  if (typeof input === "string") return oneLine(input, 160);
+  if (typeof input === "string") return oneLine(sanitize(input), 160);
   if (typeof input === "object") {
     const record = input as Record<string, unknown>;
     for (const key of INPUT_KEYS) {
-      if (typeof record[key] === "string" && (record[key] as string).trim()) return oneLine(record[key] as string, 160);
+      if (typeof record[key] === "string" && (record[key] as string).trim()) return oneLine(sanitize(record[key] as string), 160);
     }
   }
-  return oneLine(str(input), 160);
+  return oneLine(sanitize(str(input)), 160);
 }
 
 // ---------------------------------------------------------------------------
@@ -115,8 +115,8 @@ export const isMessage = (item: TurnItem): boolean => MESSAGE_TYPES.has(item.typ
 
 export function isVisible(item: TurnItem): boolean {
   if (HIDDEN_TYPES.has(item.type)) return false;
-  if (item.type === "assistant_message") return Boolean(item.streaming || (typeof item.text === "string" && item.text.trim()));
-  if (item.type === "reasoning") return Boolean(item.streaming || (typeof item.text === "string" && item.text.trim()));
+  if (item.type === "assistant_message") return Boolean(item.streaming || item.textOmitted || (typeof item.text === "string" && item.text.trim()));
+  if (item.type === "reasoning") return Boolean(item.streaming || item.textOmitted || (typeof item.text === "string" && item.text.trim()));
   if (item.type === "notification") return Boolean(str(item.summary ?? item.title ?? item.message ?? item.text ?? item.detail));
   if (["system_notice", "run_interrupt_request", "run_interrupt_result"].includes(item.type)) return Boolean(str(item.message));
   return true;
@@ -218,7 +218,7 @@ export function messageBlocks(item: TurnItem): Block[] {
       for (const step of steps.slice(0, 20)) {
         const status = str(step.status);
         const mark = status === "completed" ? "[x]" : status === "in_progress" || status === "inProgress" ? "[~]" : "[ ]";
-        blocks.push({ prefix: `  ${mark} `, text: str(step.step ?? step.text ?? step.title ?? step.content), style: status === "completed" ? "dim" : "plain" });
+        blocks.push({ prefix: `  ${mark} `, text: oneLine(sanitize(str(step.step ?? step.text ?? step.title ?? step.content)), 300), style: status === "completed" ? "dim" : "plain" });
       }
       return blocks;
     }
@@ -241,19 +241,19 @@ export function stepSummary(item: TurnItem): Block {
       return { prefix: "∴ ", text: (oneLine(stripMarkdown(text), 300) || "Thinking…") + (item.streaming ? " ▍" : ""), style: "reasoning" };
     case "command_execution": {
       const input = sanitize(str(item.input));
-      const label = input.trim() ? `$ ${firstLine(input)}` : (item.title ?? "command");
+      const label = input.trim() ? `$ ${firstLine(input)}` : sanitize(str(item.title ?? "command"));
       const exit = isFailed(item) && typeof item.exitCode === "number" && item.exitCode !== 0 ? ` (exit ${item.exitCode})` : "";
       return { prefix: icon(item), text: oneLine(label, 300) + exit, style: stepStyle(item) };
     }
     case "dynamic_tool": {
-      const name = str(item.toolName) || item.title || "tool";
+      const name = oneLine(sanitize(str(item.toolName) || str(item.title) || "tool"), 80);
       const summary = summarizeInput(item.input);
-      return { prefix: icon(item), text: summary ? `${name} ${summary}` : String(name), style: stepStyle(item) };
+      return { prefix: icon(item), text: summary ? `${name} ${summary}` : name, style: stepStyle(item) };
     }
     case "file_change": {
       const changes = Array.isArray(item.changes) ? (item.changes as Array<Record<string, unknown>>) : [];
       const describe = (name: unknown, add: unknown, del: unknown) =>
-        `${str(name) || "file"}${typeof add === "number" ? ` +${add}` : ""}${typeof del === "number" ? ` −${del}` : ""}`;
+        `${oneLine(sanitize(str(name) || "file"), 160)}${typeof add === "number" ? ` +${add}` : ""}${typeof del === "number" ? ` −${del}` : ""}`;
       const label =
         typeof item.fileName === "string" || changes.length === 0
           ? describe(item.fileName, item.additions, item.deletions)
@@ -262,10 +262,10 @@ export function stepSummary(item: TurnItem): Block {
     }
     case "file_search": {
       const count = Array.isArray(item.results) ? ` (${item.results.length} results)` : "";
-      return { prefix: "⌕ ", text: `${str(item.pattern)}${count}`, style: "tool" };
+      return { prefix: "⌕ ", text: `${oneLine(sanitize(str(item.pattern)), 200)}${count}`, style: "tool" };
     }
     case "web_search": {
-      const patterns = Array.isArray(item.patterns) ? item.patterns.map(str).join(", ") : str(item.patterns);
+      const patterns = Array.isArray(item.patterns) ? item.patterns.map((p) => oneLine(sanitize(str(p)), 120)).join(", ") : oneLine(sanitize(str(item.patterns)), 200);
       return { prefix: "⌕ ", text: `web: ${patterns}`, style: "tool" };
     }
     case "subagent":
@@ -273,7 +273,7 @@ export function stepSummary(item: TurnItem): Block {
     case "compaction":
       return { prefix: "⋯ ", text: "Context compacted", style: "dim" };
     case "handoff":
-      return { prefix: "⇄ ", text: `Handoff → ${str(item.toModel) || str(item.toProviderInstanceId)}`, style: "dim" };
+      return { prefix: "⇄ ", text: `Handoff → ${oneLine(sanitize(str(item.toModel) || str(item.toProviderInstanceId)), 120)}`, style: "dim" };
     case "notification": {
       const message = str(item.summary ?? item.title ?? item.message ?? item.text ?? item.detail) || "notification";
       return { prefix: "• ", text: oneLine(sanitize(message), 300), style: item.outcome === "failed" ? "toolErr" : "dim" };
@@ -380,6 +380,9 @@ export function reasoningRows(item: TurnItem, width: number, pad = ""): Row[] {
     const last = rows[rows.length - 1];
     rows[rows.length - 1] = { ...last, text: `${last.text} ▍`, parts: [...(last.parts ?? []), [" ▍", "reasoning"]] };
   }
+  if (item.textOmitted) {
+    rows.push({ text: `${pad}  (full reasoning omitted by T3)`, style: "dim" });
+  }
   return rows;
 }
 
@@ -421,7 +424,7 @@ export function providerLabel(instanceId: string | undefined, providers?: Map<st
   if (instanceId === "claudeAgent") return "Claude";
   if (instanceId === "codex") return "Codex";
   if (instanceId === "antigravity") return "Antigravity";
-  return providers?.get(instanceId)?.displayName ?? instanceId;
+  return oneLine(sanitize(providers?.get(instanceId)?.displayName ?? instanceId), 40);
 }
 
 const RESTING_STATUSES = ["idle", "completed", "failed", "cancelled", "interrupted", "rolled_back"];
@@ -468,7 +471,7 @@ export function threadActivity(state: ThreadState, thread: ShellThread | undefin
       case "command_execution":
         return { label: `Running: ${oneLine(sanitize(str(item.input)), 80) || "command"}`, tone: "warn" };
       case "dynamic_tool":
-        return { label: `Tool: ${str(item.toolName) || "tool"}`, tone: "warn" };
+        return { label: `Tool: ${oneLine(sanitize(str(item.toolName)), 80) || "tool"}`, tone: "warn" };
       case "subagent":
         return { label: "Subagent working", tone: "info" };
       case "approval_request":
@@ -581,7 +584,8 @@ export function antigravityGeminiProvider(provider: ProviderStatus | undefined):
   if (provider.enabled === false || provider.status === "disabled") return provider;
   const limits = provider.usageLimits;
   if (!limits) return provider;
-  const windows = limits.windows.filter(isGeminiWindow).map(normalizeGeminiWindow).sort((a, b) => windowOrder(a) - windowOrder(b));
+  const rawWindows = Array.isArray(limits.windows) ? limits.windows : [];
+  const windows = rawWindows.filter(isGeminiWindow).map(normalizeGeminiWindow).sort((a, b) => windowOrder(a) - windowOrder(b));
   return { ...provider, usageLimits: { ...limits, windows } };
 }
 
@@ -595,10 +599,11 @@ export function usageLines(
   const name = instanceId === "claudeAgent" ? "Claude" : instanceId === "codex" ? "Codex" : "Antigravity";
   const color = instanceId === "claudeAgent" ? "claude" : instanceId === "codex" ? "codex" : "antigravity";
   const lines: UsageLine[] = [];
-  const plan =
+  const rawPlan =
     instanceId === "antigravity"
       ? "Gemini"
       : provider?.auth?.label?.replace(/\s*Subscription$/i, "");
+  const plan = rawPlan ? oneLine(sanitize(rawPlan), 40) : "";
   lines.push({ parts: [[name, color], [plan ? ` · ${plan}` : "", "dim"]] });
   if (!provider) {
     lines.push({ parts: [["Not reported by T3", "dim"]] });
@@ -609,18 +614,20 @@ export function usageLines(
     return lines;
   }
   const limits = provider.usageLimits;
-  if (!limits || (limits.windows.length === 0 && !limits.unavailable && !limits.needsUsageAccess)) {
+  const windows = Array.isArray(limits?.windows) ? limits.windows : [];
+  if (!limits || (windows.length === 0 && !limits.unavailable && !limits.needsUsageAccess)) {
     lines.push({ parts: [["No usage data yet", "dim"]] });
     return lines;
   }
-  if (limits.needsUsageAccess && limits.windows.length === 0) {
+  if (limits.needsUsageAccess && windows.length === 0) {
     lines.push({ parts: [["Allow usage access in T3", "warn"]] });
     return lines;
   }
   if (limits.unavailable) {
-    lines.push({ parts: [[limits.unavailable.message ?? `Usage ${limits.unavailable.reason}`, "warn"]] });
+    const msg = oneLine(sanitize(limits.unavailable.message ?? `Usage ${limits.unavailable.reason}`), 80);
+    lines.push({ parts: [[msg, "warn"]] });
   }
-  for (const window of limits.windows) lines.push(...windowLines(window, width, now));
+  for (const window of windows) lines.push(...windowLines(window, width, now));
   if (limits.resetCredits && limits.resetCredits.availableCount > 0) {
     const n = limits.resetCredits.availableCount;
     lines.push({ parts: [[`${n} reset credit${n === 1 ? "" : "s"} available`, "info"]] });
@@ -664,14 +671,17 @@ function windowLines(window: UsageWindow, width: number, now: number): UsageLine
   const pct = Math.round(window.usedPercent);
   const pctText = `${pct}%`;
   const labelWidth = Math.max(1, width - pctText.length - 1);
-  const label = window.label.length > labelWidth ? `${window.label.slice(0, labelWidth - 1)}…` : window.label;
+  const cleanLabel = oneLine(sanitize(window.label), 80);
+  const label = textWidth(cleanLabel) > labelWidth ? fit(cleanLabel, labelWidth).trimEnd() : cleanLabel;
   const lines: UsageLine[] = [
     { parts: [[label, "plain"], [" ".repeat(Math.max(1, width - textWidth(label) - pctText.length)), "plain"], [pctText, usageTone(pct)]] },
     { parts: [[usageBar(pct, width), usageTone(pct)]] },
   ];
   if (window.resetsAt) {
     const ms = Date.parse(window.resetsAt) - now;
-    lines.push({ parts: [[`resets in ${formatDuration(ms)} · ${formatResetClock(window.resetsAt, now)}`, "dim"]] });
+    const when = Number.isFinite(ms) && ms > 0 ? `resets in ${formatDuration(ms)}` : "resets soon";
+    const clock = formatResetClock(window.resetsAt, now);
+    lines.push({ parts: [[clock ? `${when} · ${clock}` : when, "dim"]] });
   }
   return lines;
 }

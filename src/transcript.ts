@@ -66,8 +66,15 @@ export function structure(items: TurnItem[]): Entry[] {
 
 const COLLAPSED_MESSAGE_ROWS = 3;
 
+const fieldLen = (v: unknown): number => (typeof v === "string" ? v.length : v == null ? -1 : 0);
+
+const stepsSig = (steps: unknown): string => {
+  if (!Array.isArray(steps)) return "";
+  return steps.map((s) => (s && typeof s === "object" ? String((s as Record<string, unknown>).status ?? "") : "")).join(",");
+};
+
 const signature = (item: TurnItem): string =>
-  `${item.updatedAt ?? ""}|${item.status ?? ""}|${item.streaming ? 1 : 0}|${typeof item.text === "string" ? item.text.length : -1}|${typeof item.output === "string" ? item.output.length : item.output == null ? -1 : 0}|${typeof item.markdown === "string" ? item.markdown.length : -1}|${typeof item.result === "string" ? item.result.length : -1}|${typeof item.summary === "string" ? item.summary.length : -1}|${typeof item.detail === "string" ? item.detail.length : -1}|${Array.isArray(item.steps) ? item.steps.length : -1}|${item.outputOmitted ? 1 : 0}${item.textOmitted ? 1 : 0}${item.promptOmitted ? 1 : 0}${item.resultOmitted ? 1 : 0}`;
+  `${item.updatedAt ?? ""}|${item.status ?? ""}|${item.streaming ? 1 : 0}|${item.exitCode ?? ""}|${item.outputIndicatesFailure ? 1 : 0}|${item.secretStatus ?? ""}|${item.linkStatus ?? ""}|${fieldLen(item.text)}|${fieldLen(item.input)}|${fieldLen(item.output)}|${fieldLen(item.markdown)}|${fieldLen(item.prompt)}|${fieldLen(item.progress)}|${fieldLen(item.result)}|${fieldLen(item.diffStr)}|${fieldLen(item.oldStr)}|${fieldLen(item.newStr)}|${fieldLen(item.summary)}|${fieldLen(item.detail)}|${stepsSig(item.steps)}|${item.outputOmitted ? 1 : 0}${item.textOmitted ? 1 : 0}${item.promptOmitted ? 1 : 0}${item.resultOmitted ? 1 : 0}`;
 
 const indent = (blocks: Block[]): Block[] =>
   blocks.map((b) => ({ ...b, prefix: `  ${b.prefix}`, cont: `  ${b.cont ?? " ".repeat(b.prefix.length)}` }));
@@ -82,7 +89,7 @@ export class Transcript {
   /** Keys whose state differs from the default (messages open, groups and steps folded). */
   private readonly flipped = new Set<string>();
   private generation = 0;
-  private readonly rowCache = new Map<string, { sig: string; rows: Row[] }>();
+  private readonly rowCache = new Map<string, { item: TurnItem; sig: string; rows: Row[] }>();
   private cached: { key: string; layout: Layout } | undefined;
 
   isExpanded(entry: Pick<Entry, "key" | "kind">): boolean {
@@ -174,11 +181,15 @@ export class Transcript {
   private cachedRows(item: TurnItem, variant: string, seen: Set<string>, build: () => Row[]): Row[] {
     const cacheKey = `${item.id}|${variant}`;
     seen.add(cacheKey);
-    const sig = signature(item);
     const hit = this.rowCache.get(cacheKey);
-    if (hit && hit.sig === sig) return hit.rows;
+    if (hit && hit.item === item) return hit.rows;
+    const sig = signature(item);
+    if (hit && hit.sig === sig) {
+      hit.item = item;
+      return hit.rows;
+    }
     const rows = build();
-    this.rowCache.set(cacheKey, { sig, rows });
+    this.rowCache.set(cacheKey, { item, sig, rows });
     return rows;
   }
 }

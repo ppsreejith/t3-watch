@@ -152,3 +152,30 @@ test("unary read-only request resolves on Exit Success and rejects on Exit Failu
   fake.wss.close();
   fake.server.close();
 });
+
+test("unsubscribing inside onExit does not schedule a leaked retry timer", async () => {
+  let requests = 0;
+  const fake = await fakeT3((ws, frame) => {
+    requests++;
+    ws.send(JSON.stringify({ _tag: "Exit", requestId: frame.id, exit: { _tag: "Failure", cause: { message: "boom" } } }));
+  });
+  const client = new RpcClient({
+    resolve: () => ({ url: `ws://127.0.0.1:${fake.port}/ws?orchestrationProtocol=2`, token: "t" }),
+    streamRetryMs: 30,
+  });
+  let exited = false;
+  client.subscribe("s", METHODS.subscribeShell, {}, {
+    onValues() {},
+    onExit() {
+      exited = true;
+      client.unsubscribe("s");
+    },
+  });
+  client.start();
+  await waitFor(() => exited);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(requests, 1);
+  client.close();
+  fake.wss.close();
+  fake.server.close();
+});

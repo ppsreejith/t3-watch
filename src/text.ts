@@ -35,7 +35,8 @@ export function wrapText(text: string, width: number): string[] {
   const max = Math.max(1, Math.floor(width));
   const rows: string[] = [];
   for (const paragraph of text.split("\n")) {
-    if (paragraph.length <= max && PRINTABLE_ASCII.test(paragraph)) {
+    const ascii = PRINTABLE_ASCII.test(paragraph);
+    if (ascii && paragraph.length <= max) {
       rows.push(paragraph);
       continue;
     }
@@ -43,15 +44,14 @@ export function wrapText(text: string, width: number): string[] {
     let lineWidth = 0;
     let breakAt = -1;
     let breakWidth = 0;
-    for (const { segment } of segmenter.segment(paragraph)) {
-      const w = graphemeWidth(segment);
+    const feed = (segment: string, w: number) => {
       if (lineWidth + w > max && lineWidth > 0) {
         if (segment === " ") {
           rows.push(line);
           line = "";
           lineWidth = 0;
           breakAt = -1;
-          continue;
+          return;
         }
         if (breakAt > 0) {
           rows.push(line.slice(0, breakAt).trimEnd());
@@ -75,6 +75,11 @@ export function wrapText(text: string, width: number): string[] {
         breakAt = line.length;
         breakWidth = lineWidth;
       }
+    };
+    if (ascii) {
+      for (let i = 0; i < paragraph.length; i++) feed(paragraph[i], 1);
+    } else {
+      for (const { segment } of segmenter.segment(paragraph)) feed(segment, graphemeWidth(segment));
     }
     rows.push(line);
   }
@@ -138,19 +143,20 @@ export function wrapParts(spans: Span[], width: number): Span[][] {
     return [merged];
   }
 
-  type Glyph = { g: string; w: number; s: string };
   const lines: Span[][] = [];
-  let line: Glyph[] = [];
+  let lineG: string[] = [];
+  let lineS: string[] = [];
   let lineWidth = 0;
   let breakAt = -1;
   let breakWidth = 0;
 
-  const push = (glyphRow: Glyph[]) => {
-    let end = glyphRow.length;
-    while (end > 0 && glyphRow[end - 1].g === " ") end--;
+  const push = (gs: string[], ss: string[], len = gs.length) => {
+    let end = len;
+    while (end > 0 && gs[end - 1] === " ") end--;
     const out: Span[] = [];
     for (let i = 0; i < end; i++) {
-      const { g, s } = glyphRow[i];
+      const g = gs[i];
+      const s = ss[i];
       const last = out[out.length - 1];
       if (last && last[1] === s) last[0] += g;
       else out.push([g, s]);
@@ -160,40 +166,46 @@ export function wrapParts(spans: Span[], width: number): Span[][] {
 
   const feed = (g: string, w: number, s: string) => {
     if (g === "\n") {
-      push(line);
-      line = [];
+      push(lineG, lineS);
+      lineG = [];
+      lineS = [];
       lineWidth = 0;
       breakAt = -1;
       return;
     }
     if (lineWidth + w > max && lineWidth > 0) {
       if (g === " ") {
-        push(line);
-        line = [];
+        push(lineG, lineS);
+        lineG = [];
+        lineS = [];
         lineWidth = 0;
         breakAt = -1;
         return;
       }
       if (breakAt > 0) {
-        push(line.slice(0, breakAt));
-        line = line.slice(breakAt);
+        push(lineG, lineS, breakAt);
+        lineG = lineG.slice(breakAt);
+        lineS = lineS.slice(breakAt);
         lineWidth -= breakWidth;
       } else {
-        push(line);
-        line = [];
+        push(lineG, lineS);
+        lineG = [];
+        lineS = [];
         lineWidth = 0;
       }
       breakAt = -1;
       if (lineWidth + w > max && lineWidth > 0) {
-        push(line);
-        line = [];
+        push(lineG, lineS);
+        lineG = [];
+        lineS = [];
         lineWidth = 0;
       }
     }
-    line.push({ g, w, s });
+    lineG.push(g);
+    lineS.push(s);
     lineWidth += w;
     if (g === " ") {
-      breakAt = line.length;
+      breakAt = lineG.length;
       breakWidth = lineWidth;
     }
   };
@@ -208,6 +220,6 @@ export function wrapParts(spans: Span[], width: number): Span[][] {
       }
     }
   }
-  push(line);
+  push(lineG, lineS);
   return lines;
 }

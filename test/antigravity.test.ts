@@ -1,18 +1,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { parseArgs } from "../src/cli.js";
 import {
   allocateUsageHeights,
   antigravityGeminiProvider,
   isActiveStatus,
   isVisible,
   messageBlocks,
+  reasoningRows,
   stepDetail,
   stepSummary,
   threadStatus,
   usageLines,
 } from "../src/format.js";
+import { renderMarkdown } from "../src/markdown.js";
+import { cell } from "../src/render.js";
 import { hasOmittedBody, MAX_THREAD_ITEMS, ThreadState } from "../src/store.js";
-import { wrapParts } from "../src/text.js";
+import { sanitize, textWidth, wrapParts } from "../src/text.js";
 
 test("antigravityGeminiProvider keeps only Gemini 5-hour and Weekly windows and drops 3p-*", () => {
   const provider = {
@@ -155,4 +159,68 @@ test("T3 0.1.17 statuses, notifications, request items, and omitted body hydrati
   assert.equal(state.hydrateItem({ id: "i3", type: "command_execution", ordinal: 3, input: "ls", output: "README.md\n" }), true);
   assert.equal(hasOmittedBody(state.items.get("i3")!), false);
   assert.equal(stepDetail(state.items.get("i3")!).some((b) => b.text === "README.md"), true);
+});
+
+test("review regressions: hydration preservation, textOmitted, ANSI sanitization, tables, and cell boundary", () => {
+  // textOmitted items remain visible and reasoningRows displays the omitted hint.
+  const omittedReason = { id: "r0", type: "reasoning", ordinal: 1, text: "", textOmitted: true, streaming: false };
+  assert.equal(isVisible(omittedReason), true);
+  assert.equal(reasoningRows(omittedReason, 40).some((r) => r.text.includes("omitted by T3")), true);
+
+  // file_change without diff triggers hydration; same-timestamp wire updates preserve hydrated output.
+  const state = new ThreadState("t2");
+  state.apply({
+    kind: "snapshot",
+    snapshotSequence: 1,
+    projection: {
+      visibleTurnItems: [
+        { item: { id: "c1", type: "command_execution", ordinal: 1, input: "pwd", updatedAt: "2026-12-20T00:00:00Z", outputOmitted: true } },
+        { item: { id: "f1", type: "file_change", ordinal: 2, fileName: "a.ts", updatedAt: "2026-12-20T00:00:00Z" } },
+      ],
+    },
+  });
+  assert.equal(hasOmittedBody(state.items.get("f1")!), true);
+  state.hydrateItem({ id: "c1", type: "command_execution", ordinal: 1, input: "pwd", updatedAt: "2026-12-20T00:00:00Z", output: "/tmp\n" });
+  state.apply({
+    kind: "event",
+    sequence: 2,
+    event: {
+      type: "turn-item.updated",
+      payload: { id: "c1", type: "command_execution", ordinal: 1, input: "pwd", updatedAt: "2026-12-20T00:00:00Z", outputOmitted: true },
+    },
+  });
+  assert.equal(state.items.get("c1")?.output, "/tmp\n");
+  assert.equal(state.sorted()[0].output, "/tmp\n");
+
+  // Table cell with <br> does not emit raw newline in fitting table.
+  const tblLines = renderMarkdown("| A | B |\n| --- | --- |\n| x<br>y | z |", 40);
+  for (const line of tblLines) {
+    for (const [text] of line) assert.equal(text.includes("\n"), false);
+  }
+
+  // Server strings are sanitized of ANSI escapes and past reset times say "resets soon".
+  const dirtyTool = stepSummary({ id: "d1", type: "dynamic_tool", ordinal: 3, toolName: "\x1b[31mRead\x1b[0m", input: "\x1b[32m/etc/hosts\x1b[0m" });
+  assert.equal(dirtyTool.text, "Read /etc/hosts");
+  const pastUsage = usageLines(
+    "codex",
+    {
+      instanceId: "codex",
+      usageLimits: {
+        windows: [{ id: "w", kind: "weekly", label: "\x1b[31mWeekly\x1b[0m", usedPercent: 10, resetsAt: "2026-12-20T00:00:00Z" }],
+      },
+    },
+    24,
+    Date.parse("2026-12-20T01:00:00Z"),
+  );
+  const pastText = pastUsage.map((l) => l.parts.map((p) => p[0]).join(""));
+  assert.equal(pastText[1].startsWith("Weekly"), true);
+  assert.match(pastText[3], /^resets soon/);
+
+  // cell() ends with ellipsis even when an earlier part fills width exactly while more parts overflow.
+  const exact = sanitize(cell([["abc", "plain"], ["def", "plain"], ["ghi", "plain"]], 6));
+  assert.equal(textWidth(exact), 6);
+  assert.equal(exact, "abcde…");
+
+  // --print rejects empty id.
+  assert.throws(() => parseArgs(["--print", "   "]), /non-empty/);
 });

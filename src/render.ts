@@ -73,7 +73,9 @@ export function cell(parts: Part[], width: number): string {
       used += w;
       continue;
     }
-    out += paint(fit(text, width - used), key);
+    const rem = width - used;
+    // `total > width`, so this part must end with an ellipsis even if it fits `rem` exactly.
+    out += paint(fit(w <= rem ? `${text} ` : text, rem), key);
     used = width;
     break;
   }
@@ -98,21 +100,36 @@ export function highlight(parts: Part[], query: SearchQuery | undefined, current
   const text = parts.map((p) => p[0]).join("");
   const hits = hitOffsets(text, query);
   if (hits.length === 0) return parts;
-  const styleAt = (offset: number): string | undefined => {
-    for (const at of hits) if (offset >= at && offset < at + query.text.length) return at === currentAt ? "matchCurrent" : "match";
-    return undefined;
-  };
+  const needleLen = query.text.length;
   const out: Part[] = [];
+  const emit = (slice: string, style: string) => {
+    if (!slice) return;
+    const last = out[out.length - 1];
+    if (last && last[1] === style) last[0] += slice;
+    else out.push([slice, style]);
+  };
   let offset = 0;
+  let hi = 0;
   for (const [partText, partStyle] of parts) {
-    // Split each part at hit boundaries, then merge neighbours with the same style.
-    for (const char of partText) {
-      const style = styleAt(offset) ?? partStyle;
-      const last = out[out.length - 1];
-      if (last && last[1] === style) last[0] += char;
-      else out.push([char, style]);
-      offset += char.length;
+    const partEnd = offset + partText.length;
+    let pos = offset;
+    while (pos < partEnd) {
+      while (hi < hits.length && hits[hi] + needleLen <= pos) hi++;
+      if (hi >= hits.length || hits[hi] >= partEnd) {
+        emit(partText.slice(pos - offset), partStyle);
+        break;
+      }
+      const hitStart = hits[hi];
+      const hitEnd = hitStart + needleLen;
+      if (pos < hitStart) {
+        emit(partText.slice(pos - offset, hitStart - offset), partStyle);
+        pos = hitStart;
+      }
+      const segEnd = Math.min(partEnd, hitEnd);
+      emit(partText.slice(pos - offset, segEnd - offset), hitStart === currentAt ? "matchCurrent" : "match");
+      pos = segEnd;
     }
+    offset = partEnd;
   }
   return out;
 }
