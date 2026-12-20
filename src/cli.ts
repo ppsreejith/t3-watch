@@ -7,9 +7,9 @@ import { Dashboard, type Selection } from "./ui.js";
 export const HELP = `t3-watch: live, read-only, side-by-side view of T3 Code conversations
 
 Usage
-  t3-watch                   The 3 most recently active conversations
-  t3-watch -n 4              The 4 most recently active
-  t3-watch --all             Every active conversation (←/→ pages through columns)
+  t3-watch                   All active conversations (up to 4 visible; ←/→ scrolls)
+  t3-watch -n 3              Limit to the 3 most recently active conversations
+  t3-watch --all             All active conversations (default)
   t3-watch --select          Pick conversations interactively (pick order = column order)
   t3-watch <id> [<id> ...]   Specific conversations in that order (id prefix from --list)
   t3-watch --list, -l        List conversations and their ids
@@ -17,13 +17,13 @@ Usage
   t3-watch --doctor          Check the server, protocol, token scopes and data access
 
 Options
-  -n, --count <n>       Number of recent conversations (default 3)
-  -a, --all             All active conversations instead of the most recent
+  -n, --count <n>       Limit to the N most recently active conversations
+  -a, --all             All active conversations (default)
       --settled         Include settled, snoozed and archived conversations
       --subagents       Include subagent conversations
   -s, --select          Interactive picker
-  -f, --follow          Swap columns as other conversations become active
-      --no-usage        Hide the Claude/Codex usage column
+  -f, --follow          Reorder columns as activity moves between conversations
+      --no-usage        Hide the usage column
       --url <url>       T3 server (default: from ~/.t3/userdata/server-runtime.json)
       --token-file <p>  Token location (default ~/.config/t3-watch/token)
       --reissue-token   Issue a fresh read-only token
@@ -37,12 +37,12 @@ Keys
   ⇧←/⇧→, < / > move column   1-9 jump to column   p picker   u usage   r reconnect   q quit
   Vim-style h/j/k/l, b/f (page), Tab/Shift-Tab (column) and ,/. (move column) also work.
 
-Read-only: t3-watch uses a token limited to "orchestration:read" and only subscribes to
-read streams. It never sends prompts, changes threads or starts agents.
+Read-only: t3-watch uses a token limited to "orchestration:read" and only calls read-only
+RPCs. It never sends prompts, changes threads or starts agents.
 `;
 
 export interface CliArgs {
-  count: number;
+  count?: number;
   all: boolean;
   select: boolean;
   ids: string[];
@@ -62,7 +62,6 @@ export interface CliArgs {
 
 export function parseArgs(argv: string[]): CliArgs {
   const args: CliArgs = {
-    count: 3,
     all: false,
     select: false,
     ids: [],
@@ -163,8 +162,8 @@ export function parseArgs(argv: string[]): CliArgs {
 
 export function selectionFor(args: CliArgs): Selection {
   if (args.ids.length > 0) return { mode: "ids", ids: args.ids };
-  if (args.all) return { mode: "all" };
-  return { mode: "recent", count: args.count };
+  if (!args.all && args.count !== undefined) return { mode: "recent", count: args.count };
+  return { mode: "all" };
 }
 
 export async function main(argv: string[]): Promise<void> {

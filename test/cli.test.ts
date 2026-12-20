@@ -5,7 +5,8 @@ import { buildWsUrl } from "../src/config.js";
 import { parseKeys } from "../src/ui.js";
 
 test("argument parsing", () => {
-  assert.deepEqual(selectionFor(parseArgs([])), { mode: "recent", count: 3 });
+  assert.deepEqual(selectionFor(parseArgs([])), { mode: "all" });
+  assert.deepEqual(selectionFor(parseArgs(["-n", "3"])), { mode: "recent", count: 3 });
   assert.deepEqual(selectionFor(parseArgs(["-n", "4"])), { mode: "recent", count: 4 });
   assert.deepEqual(selectionFor(parseArgs(["-n5"])), { mode: "recent", count: 5 });
   assert.deepEqual(selectionFor(parseArgs(["--count=6"])), { mode: "recent", count: 6 });

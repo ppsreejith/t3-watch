@@ -17,6 +17,7 @@ import { renderMarkdown } from "../src/markdown.js";
 import { cell } from "../src/render.js";
 import { hasOmittedBody, MAX_THREAD_ITEMS, ThreadState } from "../src/store.js";
 import { sanitize, textWidth, wrapParts } from "../src/text.js";
+import { MAX_VISIBLE_COLUMNS, subscriptionWindow, visibleColumnLayout } from "../src/ui.js";
 
 test("antigravityGeminiProvider keeps only Gemini 5-hour and Weekly windows and drops 3p-*", () => {
   const provider = {
@@ -223,4 +224,30 @@ test("review regressions: hydration preservation, textOmitted, ANSI sanitization
 
   // --print rejects empty id.
   assert.throws(() => parseArgs(["--print", "   "]), /non-empty/);
+});
+
+test("visibleColumnLayout caps at 4 visible panes and subscriptionWindow bounds large lists", () => {
+  // Wide terminal with 7 active threads shows at most 4 side by side.
+  assert.equal(visibleColumnLayout(260, 7, true).visible, MAX_VISIBLE_COLUMNS);
+  assert.equal(visibleColumnLayout(260, 7, false).visible, MAX_VISIBLE_COLUMNS);
+  // Fewer than 4 threads use only as many panes as threads.
+  assert.equal(visibleColumnLayout(260, 2, true).visible, 2);
+  // Narrow terminal automatically drops below 4 panes so columns stay readable.
+  assert.equal(visibleColumnLayout(110, 6, true).visible, 3);
+  assert.equal(visibleColumnLayout(100, 6, true).visible, 2);
+  assert.equal(visibleColumnLayout(60, 6, true).visible, 2);
+
+  // Up to 12 columns stay fully subscribed for instant horizontal scrolling.
+  assert.equal(subscriptionWindow(10, 0, 4).size, 10);
+  assert.equal(subscriptionWindow(12, 4, 4).size, 12);
+
+  // Larger lists (e.g. --settled) keep only viewport ± margin + extra indices live.
+  assert.deepEqual(
+    [...subscriptionWindow(50, 10, 4, [25])].sort((a, b) => a - b),
+    [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 25],
+  );
+  assert.deepEqual(
+    [...subscriptionWindow(50, 0, 4)].sort((a, b) => a - b),
+    [0, 1, 2, 3, 4, 5, 6],
+  );
 });

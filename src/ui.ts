@@ -74,6 +74,48 @@ interface Search {
 }
 
 const MIN_COLUMN_WIDTH = 26;
+export const MAX_VISIBLE_COLUMNS = 4;
+export const MAX_FULL_SUBSCRIPTIONS = 12;
+export const SUBSCRIPTION_MARGIN = 3;
+
+export function visibleColumnLayout(
+  width: number,
+  total: number,
+  usageEnabled: boolean,
+): { usageOn: boolean; usageWidth: number; columnSpace: number; visible: number } {
+  const usageOn = usageEnabled && width >= 72;
+  const usageWidth = usageOn ? Math.min(36, Math.max(27, Math.floor(width * 0.2))) : 0;
+  const columnSpace = width - 1 - (usageOn ? usageWidth + 1 : 0);
+  const maxVisible = Math.max(1, Math.min(MAX_VISIBLE_COLUMNS, Math.floor(columnSpace / (MIN_COLUMN_WIDTH + 1))));
+  const visible = Math.max(1, Math.min(total || 1, maxVisible));
+  return { usageOn, usageWidth, columnSpace, visible };
+}
+
+/**
+ * Column indices that should keep live `subscribeThread` streams open.
+ * Up to `maxFull` columns stay subscribed all at once for instant scrolling; beyond that,
+ * only the visible viewport plus `margin` neighbors on each side stay live.
+ */
+export function subscriptionWindow(
+  total: number,
+  offset: number,
+  visible: number,
+  extraIndices: number[] = [],
+  maxFull = MAX_FULL_SUBSCRIPTIONS,
+  margin = SUBSCRIPTION_MARGIN,
+): Set<number> {
+  const active = new Set<number>();
+  if (total <= 0) return active;
+  if (total <= maxFull) {
+    for (let i = 0; i < total; i++) active.add(i);
+    return active;
+  }
+  const start = Math.max(0, offset - margin);
+  const end = Math.min(total - 1, offset + Math.max(1, visible) - 1 + margin);
+  for (let i = start; i <= end; i++) active.add(i);
+  for (const idx of extraIndices) if (idx >= 0 && idx < total) active.add(idx);
+  return active;
+}
 const PROVIDER_PAINT = (id: string | undefined) =>
   id === "codex" ? "codex" : id === "claudeAgent" ? "claude" : id === "antigravity" ? "antigravity" : "header";
 
@@ -292,7 +334,7 @@ export class Dashboard {
   /** `stable` keeps surviving columns where they are and fills freed slots in place. */
   private applySelection(stable = false, refresh = false): void {
     const target = this.targetIds(refresh);
-    if (!stable) {
+    if (!stable || refresh || this.options.follow) {
       this.setColumns(target);
       return;
     }
@@ -313,20 +355,19 @@ export class Dashboard {
     const existing = new Map(this.columns.map((c) => [c.threadId, c]));
     const keep = new Set(ids);
     for (const column of this.columns) {
-      if (!keep.has(column.threadId)) {
-        this.client.unsubscribe(`thread:${column.threadId}`);
-        const prefix = `${column.threadId}|`;
-        for (const key of this.hydratedVersions.keys()) if (key.startsWith(prefix)) this.hydratedVersions.delete(key);
-      }
+      if (!keep.has(column.threadId)) this.unsubscribeColumn(column, false);
     }
     if (this.search && !keep.has(this.search.column.threadId)) this.search = undefined;
     this.columns = ids.map((id) => existing.get(id) ?? this.createColumn(id));
     this.selected = Math.min(this.selected, Math.max(0, this.columns.length - 1));
+    const { visible } = visibleColumnLayout(this.stdout.columns || 80, this.columns.length, this.usage);
+    this.offset = clamp(this.offset, 0, Math.max(0, this.columns.length - visible));
+    this.syncSubscriptions(visible);
     this.scheduleRender();
   }
 
   private createColumn(threadId: string): Column {
-    const column: Column = {
+    return {
       threadId,
       state: new ThreadState(threadId),
       transcript: new Transcript(),
@@ -337,11 +378,16 @@ export class Dashboard {
       width: 40,
       height: 10,
     };
+  }
+
+  private subscribeColumn(column: Column): void {
+    const key = `thread:${column.threadId}`;
+    if (this.client.hasSubscription(key)) return;
     this.client.subscribe(
-      `thread:${threadId}`,
+      key,
       METHODS.subscribeThread,
       // Bounded snapshots return the recent tail instead of the full (potentially huge) history.
-      { threadId, acceptBoundedSnapshot: true },
+      { threadId: column.threadId, acceptBoundedSnapshot: true },
       {
         onValues: (values) => {
           let changed = false;
@@ -357,7 +403,30 @@ export class Dashboard {
         },
       },
     );
-    return column;
+  }
+
+  private unsubscribeColumn(column: Column, resetState: boolean): void {
+    this.client.unsubscribe(`thread:${column.threadId}`);
+    const prefix = `${column.threadId}|`;
+    for (const key of this.hydratedVersions.keys()) if (key.startsWith(prefix)) this.hydratedVersions.delete(key);
+    if (resetState) {
+      column.state = new ThreadState(column.threadId);
+      column.transcript = new Transcript();
+    }
+  }
+
+  private syncSubscriptions(visible: number): void {
+    const extra: number[] = [this.selected];
+    if (this.search) {
+      const idx = this.columns.indexOf(this.search.column);
+      if (idx >= 0) extra.push(idx);
+    }
+    const active = subscriptionWindow(this.columns.length, this.offset, visible, extra);
+    for (let i = 0; i < this.columns.length; i++) {
+      const column = this.columns[i];
+      if (active.has(i)) this.subscribeColumn(column);
+      else if (this.client.hasSubscription(`thread:${column.threadId}`)) this.unsubscribeColumn(column, true);
+    }
   }
 
   private openPicker(): void {
@@ -835,15 +904,12 @@ export class Dashboard {
   }
 
   private renderDashboard(width: number, height: number): string[] {
-    const usageOn = this.usage && width >= 72;
-    const usageWidth = usageOn ? Math.min(36, Math.max(27, Math.floor(width * 0.2))) : 0;
-    const columnSpace = width - 1 - (usageOn ? usageWidth + 1 : 0);
-    const maxVisible = Math.max(1, Math.floor(columnSpace / (MIN_COLUMN_WIDTH + 1)));
     const total = this.columns.length;
-    const visible = Math.max(1, Math.min(total || 1, maxVisible));
+    const { usageOn, usageWidth, columnSpace, visible } = visibleColumnLayout(width, total, this.usage);
     if (this.selected < this.offset) this.offset = this.selected;
     if (this.selected >= this.offset + visible) this.offset = this.selected - visible + 1;
     this.offset = clamp(this.offset, 0, Math.max(0, total - visible));
+    this.syncSubscriptions(visible);
 
     const contentWidth = columnSpace - visible;
     const widths = Array.from({ length: visible }, (_, i) => Math.floor(contentWidth / visible) + (i < contentWidth % visible ? 1 : 0));
@@ -1043,7 +1109,11 @@ export class Dashboard {
         break;
     }
     parts.push([" · read-only", "dim"]);
-    if (total > visible) parts.push([` · cols ${this.offset + 1}-${this.offset + visible}/${total}`, "info"]);
+    if (total > visible) {
+      const hasLeft = this.offset > 0;
+      const hasRight = this.offset + visible < total;
+      parts.push([` · ${hasLeft ? "◀ " : ""}${this.offset + 1}-${this.offset + visible}/${total}${hasRight ? " ▶" : ""}`, "info"]);
+    }
     if (this.search) parts.push([` · /${this.search.query}`, "info"], this.searchSummary(this.search), [" n ↑ · N ↓ · Esc", "dim"]);
     if (this.notice && Date.now() - this.notice.at < 8_000) parts.push([` · ${label(this.notice.text)}`, this.notice.tone]);
     const used = parts.reduce((n, [t]) => n + textWidth(t), 0);

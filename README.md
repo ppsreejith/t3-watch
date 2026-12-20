@@ -33,18 +33,18 @@ On first run t3-watch creates a read-only access token with T3's own CLI (see
 ## Usage
 
 ```bash
-t3-watch                 # the 3 most recently active conversations
-t3-watch -n 4            # the 4 most recently active
-t3-watch --all           # every active conversation
+t3-watch                 # all active conversations (up to 4 visible; ←/→ scrolls)
+t3-watch -n 3            # limit to the 3 most recently active
 t3-watch --select        # pick conversations interactively
 t3-watch 733d94b5 0735   # specific conversations, in this order
 t3-watch --list          # list conversations and their ids
 ```
 
 Settled, snoozed and archived conversations are hidden; add `--settled` to include them.
-Subagent conversations are hidden; add `--subagents` to include them. `--follow` swaps columns
-as other conversations become active, and `--no-usage` hides the usage column. See
-`t3-watch --help` for everything else.
+Subagent conversations are hidden; add `--subagents` to include them. Up to 4 conversations
+are shown side by side at once (fewer on narrower terminals), and `←`/`→` scrolls smoothly
+across the rest. `--follow` reorders columns as activity moves, and `--no-usage` hides the
+usage column. See `t3-watch --help` for everything else.
 
 ### Reading a conversation
 
